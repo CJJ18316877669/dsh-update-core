@@ -24,6 +24,21 @@ export function hotUpdateCapability(ctx) {
 }
 
 /**
+ * Whether one plan item can be replaced in place.
+ *
+ * `updateBundle` only accepts a registry package saved under its own name; a
+ * Git copy needs a spec pinned to a full commit and a `file:`/`link:` copy has
+ * no registry version at all. Everything else has to go through the restarting
+ * helper, which reinstalls from `package.json` exactly as before.
+ *
+ * @param {{action?: string, source?: string, to?: string, version?: string}} item
+ */
+export function canReplaceInPlace(item) {
+  if (!item || item.action !== 'update') return false;
+  return item.source === 'registry' && typeof (item.version || item.to) === 'string';
+}
+
+/**
  * Watch one update's streamed output and steps.
  *
  * `updateBundle` runs pnpm under the manager's own lock and can take minutes,
@@ -106,21 +121,6 @@ export async function replaceInPlace(manager, items, options = {}) {
 }
 
 /**
- * Whether one plan item can be replaced in place.
- *
- * `updateBundle` only accepts a registry package saved under its own name; a
- * Git copy needs a spec pinned to a full commit and a `file:`/`link:` copy has
- * no registry version at all. Everything else has to go through the restarting
- * helper, which reinstalls from `package.json` exactly as before.
- *
- * @param {{action?: string, source?: string, to?: string, version?: string}} item
- */
-export function canReplaceInPlace(item) {
-  if (!item || item.action !== 'update') return false;
-  return item.source === 'registry' && typeof (item.version || item.to) === 'string';
-}
-
-/**
  * Confirm the replacement landed on disk.
  *
  * The Plugin Manager owns the install, so this only re-reads what it should
@@ -149,6 +149,8 @@ export async function verifyReplacement(profileDir, items) {
 }
 
 /**
+ * Run a plugin-only update that the plan already resolved.
+ *
  * @typedef {object} PluginUpdateOutcome
  * @property {boolean} ok Whether every requested item now runs the target version.
  * @property {Array<object>} updated Items that reached their target version.

@@ -6,7 +6,7 @@
 > 状态：**Windows + nightly 早期预览（Beta）**<br>
 > 目标：一个按钮完成 Harness 版本更新，为可验证的插件选择兼容版本，并在失败时恢复核心与 profile；无法确认兼容性的插件保持当前版本。
 
-**当前状态：`dsh-update-core@0.3.18` 与 `dsh-update-core-plugin@0.2.17` 可运行、可测试、可复用，仅支持 Windows x64。** 173 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
+**当前状态：`dsh-update-core@0.3.19` 与 `dsh-update-core-plugin@0.2.18` 可运行、可测试、可复用，仅支持 Windows x64。** 189 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
 
 ### 当前公开预览边界
 
@@ -54,8 +54,28 @@ Desktop 的定位不依赖固定安装目录：优先使用运行中的进程路
 - 同名但仓库不一致：拒绝更新，标记 `repository-mismatch`；
 - 插件源或 GitHub 元数据暂时不可达：逐插件显示告警并保持当前版本；
 - 可对单个插件“忽略此版本”，上游再发新版本后会重新提示；
+- 可对单个插件“更新此项”，只更新它自己、不升级核心；插件表格每行都有该按钮，“只更新全部插件”一次处理全部待更新项；
 - 每 6 小时自动检查一次（可通过 `autoCheckHours` 调整）；
 - 展示最近 30 次更新历史，包括核心版本、插件数量和回滚结果。
+
+### 只更新插件，不重启
+
+“更新此项”和“只更新全部插件”走 `POST /dsh-update/api/plugins/update`，请求体可带 `names`（省略即全部），并且总是在服务器端与当前计划求交集——页面再旧也无法安装计划未批准的版本。传输方式按插件逐项决定：
+
+| 情况 | 传输 | 结果 |
+|---|---|---|
+| 注册表来源，且 profile 启用了 HMR | 进程内 `pluginManager.updateBundle` | Desktop 不关闭、不重启，HMR 直接替换模块 |
+| Git / `file:` / 无 HMR | 重启助手（复用一键更新的流程，计划按**当前已装核心**重新解析并收窄） | 关闭并重启 Desktop |
+
+热更新路径的语义边界：
+
+- 只接受计划里 `action: 'update'` 且 `source: 'registry'` 的项；`updateBundle` 本身也只接受按自身包名保存的注册表包。
+- 逐个执行并在首个失败处停止；失败时 Plugin Manager 会自行恢复上一版本，结果按“部分完成”如实上报，不会记成成功。
+- 更新后重新读取每个 `package.json` 校验版本；不一致即判定失败。
+- 混有需要重启的项时，先完成可热更的部分，并在结果中列出 `restartRequired`，提示改用“一键更新并重启”，不会自行重启。
+- 纯插件更新**不会**升级核心，也不会覆盖已记录的核心回滚点（见下）。
+
+`core-state.json` 只在真正替换核心的 run 中写入；纯插件或纯 profile 的 run 会保留此前的 `currentBefore` 与 `rollbackInstaller`，避免一次插件更新摧毁上一次核心更新留下的回滚点。
 
 点击“一键更新并重启”后，更新请求会立即返回，设置页内置的进度条实时显示安装包下载百分比、已下载大小和阶段（下载核心安装包 / 下载回滚安装包 / 关闭 Desktop / 安装核心 / 更新插件 / 启动验证），不再依赖外部窗口。Desktop 重启后，`active-run.json` 与带 PID 存活检测的 `update.lock` 会把尚未结束的运行恢复到设置页。插件启动 detached supervisor，由它管理 helper；helper 异常退出而没有写入终态时，supervisor 会依据持久化的核心/profile 变更标记自动执行一次恢复。核心更新前还会预先下载当前版本的官方安装包，并在本次 run 目录内备份 `package.json`、锁文件、`cordis.patch.yml`、`cordis.yml`、`compatibility.json` 等 profile 配置。恢复优先使用 pnpm 离线存储，每次 run 的回滚点相互隔离；插件启动后会生成旧安装包清理报告，显式开启 `pruneOldArtifacts` 后才执行清理。
 
@@ -137,6 +157,8 @@ node src/cli.mjs status --home <dir>
 | `src/journal.mjs` | fsync 原子写、7 状态迁移、终端归档、启动恢复判定、staging 证据 |
 | `src/watchdog.mjs` / `src/watchdog-helper.mjs` | 武装、心跳、截止时间、版本判定；detached helper 在主进程失联时按 journal 回滚 |
 | `src/plugin-gate.mjs` | `engines.dsh` / peer 判定（含作者声明兜底）、五种处置、staging 回填、证据式禁用 |
+| `plugin/lib/hot-update.mjs` | 单插件热更新的能力探测、可替换范围、`updateBundle` 调用、版本回读与进度事件订阅 |
+| `plugin/lib/plugin-update.mjs` | 纯插件更新的两种传输：可热更的走 Plugin Manager，其余交给重启助手 |
 | `src/backends/npm.mjs` | dist-tag、SRI、目标 Node/OS/CPU 预检、staging 安装与启动探测、ProfileStore、原子切换、快照回滚、pnpm/allowBuilds |
 | `src/backends/electron-updater.mjs` | 桌面 autoUpdater 与 Coordinator 适配；`delegated` 不提交事务 |
 | `src/backends/fake.mjs` | 全阶段故障注入，供测试、CLI 和 live 原型 |

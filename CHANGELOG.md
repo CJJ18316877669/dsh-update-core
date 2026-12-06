@@ -2,6 +2,26 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.19] - 2026-12-06
+
+### Added
+
+- Plugin-only updates. Each plugin row gained **更新此项**, the toolbar gained **只更新全部插件**, and both call the new `POST /dsh-update/api/plugins/update` with optional `names`. The request is always intersected with the current plan on the server, so a stale page cannot install a version the last check did not approve.
+- Registry plugins are now replaced inside the running process through the `pluginManager` service: the Desktop is never closed, HMR swaps the module, and the user keeps their editing state. Verified on a live profile — `dsh-context`, `@mars-sea/dsh-commandcode-provider` and `dsh-connect-workbuddy` each updated from the settings page with no restart.
+- A plugin-only run never installs a core, and Git or `file:` packages (or a profile without HMR) are handed to the restarting helper with a plan narrowed to the chosen packages and resolved against the **installed** core.
+- The page shows which contract each compatibility verdict came from, and the plan reports `pluginUpdate` capability so the buttons explain why they are unavailable.
+
+### Fixed
+
+- A run that did not replace the core still wrote `core-state.json`, recording `currentBefore` as the version that was never replaced and nulling `rollbackInstaller`. A plugin-only update therefore destroyed the core rollback point recorded by an earlier core update; the point on this machine survived the three verification runs after the fix. `core-state.json` is now written only by a run that installs the core.
+- The status cache was not invalidated when a hot run finished, so the page repeated the pre-update plan for one cache window and still showed the old installed version. The cache is now dropped when the run settles.
+- A pending core release no longer makes a plugin-only request impossible: the restarting branch rebuilds the plan against the installed core instead of refusing.
+- An unreachable or unpublished core feed no longer hides every plugin update; the feed error is reported separately as `coreError`.
+
+### Tests
+
+- Added hot-update, plugin-only transport and page-contract coverage, plus source-level regression tests pinning the core-state and cache rules; **189/189** pass.
+
 ## [0.3.18] - 2026-12-06
 
 ### Added

@@ -90,7 +90,7 @@
 <body>
 <div class="card">
   <h1>DeepSeek Harness 一键更新</h1>
-  <p>更新官方 Desktop 核心，并把 profile 中的插件升级到与新核心兼容的最高版本。没有兼容版本的插件保持原样，不删除、不主动禁用。</p>
+  <p>更新官方 Desktop 核心，并把 profile 中的插件升级到与新核心兼容的最高版本。没有兼容版本的插件保持原样，不删除、不主动禁用。单个插件也可以只更新它自己，无需升级核心。</p>
   <div class="versions">
     <div><span>当前核心</span><b id="current">—</b></div>
     <div><span>最新核心</span><b id="latest">—</b></div>
@@ -99,6 +99,7 @@
   <div class="row">
     <button id="check">重新检查</button>
     <button id="update" disabled>一键更新并重启</button>
+    <button id="updateAllPlugins" class="mini" disabled>只更新全部插件</button>
     <button id="rollback" class="mini danger" disabled>回滚上一版本</button>
     <span id="state" role="status" aria-live="polite"></span>
   </div>
@@ -239,6 +240,16 @@
     $('state').innerHTML = core + blocked + warnings + unverified;
     $('update').disabled = !data.updateAvailable || busy;
     $('update').title = compatibilityRisks.length ? (data.blockReason || '存在兼容性风险') : '';
+    const pluginOnly = data.pluginUpdate || {};
+    const pluginCount = Number(pluginOnly.count || 0);
+    $('updateAllPlugins').disabled = busy || !pluginOnly.available || pluginCount === 0;
+    $('updateAllPlugins').title = pluginOnly.available
+      ? (pluginCount === 0
+        ? '没有待更新的插件'
+        : (Number(pluginOnly.hotCount || 0) === pluginCount
+          ? '逐个更新全部插件，不关闭也不重启应用'
+          : '部分插件需重启后生效；会先更新可热更的，其余提示重启'))
+      : `当前无法独立更新插件（${pluginOnly.reason || 'unknown'}）`;
     const hasCoreRollback = Boolean(data.rollback?.core);
     const hasProfileRollback = Boolean(data.rollback?.profile);
     $('rollback').disabled = busy || (!hasCoreRollback && !hasProfileRollback);
@@ -269,7 +280,13 @@
       }
       let button = '';
       if (item.action === 'update') {
-        button = '<button class="mini" data-ignore="' + esc(item.name) + '" data-version="' +
+        const hotOk = Boolean(data.pluginUpdate?.available) && item.source === 'registry';
+        const title = hotOk
+          ? '只更新这一个插件，不关闭也不重启 DeepSeek Harness'
+          : '该插件需重启后生效；将只更新它并重启应用';
+        button = '<button class="mini primary" data-update-one="' + esc(item.name) +
+          '" title="' + esc(title) + '">' + (hotOk ? '更新此项' : '更新并重启') + '</button> ' +
+          '<button class="mini" data-ignore="' + esc(item.name) + '" data-version="' +
           esc(item.version || item.to) + '">忽略此版本</button>';
       } else if (item.reason === 'ignored-version' && data.ignored && data.ignored[item.name]) {
         button = '<button class="mini" data-clear="' + esc(item.name) + '">取消忽略</button>';
@@ -374,9 +391,62 @@
     }
   };
 
+  /**
+   * Update one plugin, or every pending plugin, without touching the core.
+   *
+   * `names` omitted means every update the plan resolved. The server narrows the
+   * request against that plan, so a stale page cannot install anything the last
+   * check did not approve.
+   */
+  async function updatePlugins(names) {
+    if (!snapshot) return;
+    const single = Array.isArray(names) && names.length === 1 ? names[0] : null;
+    const hotCapable = Boolean(snapshot.pluginUpdate?.available);
+    const item = single ? snapshot.plan.items.find((entry) => entry.name === single) : null;
+    const hot = hotCapable && (!single || item?.source === 'registry');
+    const count = single ? 1 : (snapshot.pluginUpdate?.count || 0);
+    const lines = [
+      single ? `只更新插件 ${single}。` : `更新全部 ${count} 个待更新插件。`,
+      hot
+        ? '插件会在运行中直接替换，不会关闭或重启 DeepSeek Harness。'
+        : '这些插件需要重启后生效，应用会被关闭并重新启动。',
+    ];
+    if (single && hot) {
+      const parts = [];
+      if (snapshot.core.update) parts.push(`核心可升级到 ${snapshot.core.version}，本次不会升级。`);
+      if (parts.length) lines.push(parts.join(''));
+    }
+    if (!confirm(lines.join('\n') + '\n\n确认继续？')) return;
+    const buttons = [$('update'), $('updateAllPlugins')];
+    buttons.forEach((button) => { button.disabled = true; });
+    $('progressCard').hidden = false;
+    $('progressCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    $('progress').textContent = '正在启动插件更新…';
+    try {
+      const { response, data } = await api('/dsh-update/api/plugins/update', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ confirm: true, ...(single ? { names: [single] } : {}) }),
+      });
+      if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+      startPolling(data.run || data.runDir.split(/[\\/]/).pop());
+    } catch (error) {
+      $('state').textContent = '插件更新失败：' + error.message;
+      load();
+    }
+  }
+
+  $('updateAllPlugins').onclick = () => updatePlugins(undefined);
+
   $('plugins').onclick = async (event) => {
+    const one = event.target.closest('[data-update-one]');
     const ignore = event.target.closest('[data-ignore]');
     const clear = event.target.closest('[data-clear]');
+    if (one) {
+      event.preventDefault();
+      await updatePlugins([one.dataset.updateOne]);
+      return;
+    }
     if (!ignore && !clear) return;
     event.preventDefault();
     const body = ignore

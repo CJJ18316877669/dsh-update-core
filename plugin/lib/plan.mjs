@@ -30,18 +30,78 @@ export function looksLikeCore(name) {
   return typeof name === 'string' && (name === CORE_PREFIX || name.startsWith(`${CORE_PREFIX}-`));
 }
 
+/**
+ * Where a compatibility verdict came from.
+ *
+ * The first two are enforced by DSH itself: `@deepseek-ai/dsh-app-boot` reads an
+ * own `engines.dsh` alone and otherwise every `@deepseek-ai/dsh*` peer range, and
+ * the host skips a bundle that fails. Their verdict is therefore authoritative
+ * and is never widened here.
+ *
+ * The last two are author-declared fields DSH does not read at all. They are
+ * consulted only after the host's own contract is known to be absent, so they
+ * can turn `unknown` into a verdict but can never override a verdict the running
+ * host would enforce.
+ */
+export const COMPAT_SOURCES = Object.freeze({
+  engines: 'engines.dsh',
+  peers: 'peerDependencies',
+  nestedEngines: 'dsh.engines.dsh',
+  declared: 'dsh.compatibility',
+});
+
+function rangeVerdict(target, value, source, invalidReason = 'invalid-range') {
+  const range = typeof value === 'string' ? value.trim() : '';
+  if (!range || range.startsWith('workspace:') || !parseRange(range)) {
+    return { status: 'invalid', reason: invalidReason, range, source };
+  }
+  return satisfies(target, range, { includePrerelease: true })
+    ? { status: 'ok', range, source }
+    : { status: 'incompatible', reason: 'range-not-satisfied', range, source };
+}
+
+/**
+ * Read an author-declared release map such as
+ * `{ "0.2.2-rc.5": "compatible", "0.2.1-rc.2+": "compatible" }`.
+ *
+ * A key names one release, or every release from that one on when it ends in
+ * `+`. The highest matching key wins, and only the exact strings `compatible`
+ * and `incompatible` carry a verdict; anything else is ignored so an unexpected
+ * value falls back to `unknown` instead of silently allowing an update.
+ */
+function releaseVerdict(target, map) {
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return null;
+  let best = null;
+  for (const [rawKey, rawValue] of Object.entries(map)) {
+    if (typeof rawValue !== 'string') continue;
+    const declared = rawValue.trim().toLowerCase();
+    if (declared !== 'compatible' && declared !== 'incompatible') continue;
+    const key = rawKey.trim();
+    const open = key.endsWith('+');
+    const base = parse(open ? key.slice(0, -1).trim() : key);
+    if (!base) continue;
+    const order = compare(target, base);
+    if (open ? order < 0 : order !== 0) continue;
+    if (!best || compare(base, best.base) > 0) best = { base, declared, key };
+  }
+  if (!best) return null;
+  return best.declared === 'compatible'
+    ? { status: 'ok', range: best.key, source: COMPAT_SOURCES.declared, declaredRelease: best.key }
+    : {
+      status: 'incompatible',
+      reason: 'declared-incompatible',
+      range: best.key,
+      source: COMPAT_SOURCES.declared,
+      declaredRelease: best.key,
+    };
+}
+
 export function compat(manifest, targetCore) {
   const target = parse(targetCore);
   if (!target) return { status: 'invalid', reason: 'invalid-target-core' };
   if (!manifest || typeof manifest !== 'object') return { status: 'unknown', reason: 'missing-manifest' };
   if (manifest.engines && typeof manifest.engines === 'object' && manifest.engines.dsh !== undefined) {
-    const range = typeof manifest.engines.dsh === 'string' ? manifest.engines.dsh.trim() : '';
-    if (!range || range.startsWith('workspace:') || !parseRange(range)) {
-      return { status: 'invalid', reason: 'invalid-engines-dsh', range };
-    }
-    return satisfies(target, range, { includePrerelease: true })
-      ? { status: 'ok', range }
-      : { status: 'incompatible', reason: 'range-not-satisfied', range };
+    return rangeVerdict(target, manifest.engines.dsh, COMPAT_SOURCES.engines, 'invalid-engines-dsh');
   }
   const peers = manifest.peerDependencies;
   if (peers && typeof peers === 'object') {
@@ -50,18 +110,38 @@ export function compat(manifest, targetCore) {
       let matched = '';
       for (const [name, value] of entries) {
         const range = typeof value === 'string' ? value.trim() : '';
-        if (!range) return { status: 'invalid', reason: `invalid-peer:${name}`, range };
+        if (!range) {
+          return { status: 'invalid', reason: `invalid-peer:${name}`, range, source: COMPAT_SOURCES.peers };
+        }
         if (range.startsWith('workspace:')) {
           matched ||= range;
           continue;
         }
-        if (!parseRange(range)) return { status: 'invalid', reason: `invalid-peer:${name}`, range };
+        if (!parseRange(range)) {
+          return { status: 'invalid', reason: `invalid-peer:${name}`, range, source: COMPAT_SOURCES.peers };
+        }
         if (!satisfies(target, range, { includePrerelease: true })) {
-          return { status: 'incompatible', reason: `peer-not-satisfied:${name}`, range };
+          return { status: 'incompatible', reason: `peer-not-satisfied:${name}`, range, source: COMPAT_SOURCES.peers };
         }
         matched ||= range;
       }
-      return { status: 'ok', range: matched };
+      return { status: 'ok', range: matched, source: COMPAT_SOURCES.peers };
+    }
+  }
+  // Author-declared fallbacks. Neither field is read by the running host, so a
+  // verdict here never contradicts it: there is no host contract to contradict.
+  const dshField = manifest.dsh && typeof manifest.dsh === 'object' && !Array.isArray(manifest.dsh)
+    ? manifest.dsh
+    : null;
+  if (dshField?.engines && typeof dshField.engines === 'object' && dshField.engines.dsh !== undefined) {
+    return rangeVerdict(target, dshField.engines.dsh, COMPAT_SOURCES.nestedEngines);
+  }
+  const declaredCompat = dshField?.compatibility;
+  if (declaredCompat && typeof declaredCompat === 'object' && !Array.isArray(declaredCompat)) {
+    const fromReleases = releaseVerdict(target, declaredCompat.dshReleases);
+    if (fromReleases) return fromReleases;
+    if (declaredCompat.dsh !== undefined) {
+      return rangeVerdict(target, declaredCompat.dsh, COMPAT_SOURCES.declared);
     }
   }
   return { status: 'unknown', reason: 'no-version-contract' };
@@ -367,7 +447,13 @@ export function createPluginPlan(dependencies, installedManifests, available, ta
     });
   }
   for (const item of items) {
-    item.installedCompatibility = installedCompatibility(installedManifests.get(item.name), targetCore);
+    const manifest = installedManifests.get(item.name) || null;
+    item.installedCompatibility = installedCompatibility(manifest, targetCore);
+    // Record where the verdict came from so the UI can show why a plugin is
+    // `unknown` instead of asking the user to guess.
+    const state = manifest ? compat(manifest, targetCore) : null;
+    item.installedContract = state?.source || null;
+    item.installedRange = state?.range || null;
   }
   const sourceWarnings = items
     .filter((item) => item.sourceError)

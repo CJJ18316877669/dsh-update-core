@@ -19,10 +19,82 @@ export function isCorePlugin(plugin) {
 }
 
 /**
- * 四层契约中的版本层：engines.dsh 优先；否则看 @deepseek-ai/dsh* peer。
+ * 兼容结论的来源。
+ *
+ * 前两项由 dsh 自身强制：`@deepseek-ai/dsh-app-boot` 只读顶层 `engines.dsh`，
+ * 否则逐条检查 `@deepseek-ai/dsh*` peer 范围，不满足的组合包在加载 profile 时
+ * 被跳过。因此这两项的结论具有权威性，这里绝不放宽。
+ *
+ * 后两项是 dsh 根本不读的作者声明字段，只在宿主自身的契约缺失时才参考：它们
+ * 可以把 unknown 变成明确结论，但无法覆盖宿主会强制执行的结论。
+ */
+export const COMPAT_SOURCES = Object.freeze({
+  engines: 'engines.dsh',
+  peers: 'peerDependencies',
+  nestedEngines: 'dsh.engines.dsh',
+  declared: 'dsh.compatibility',
+});
+
+/**
+ * @param {ParsedVersion} target
+ * @param {unknown} value
+ * @param {string} source
+ * @returns {{status:'ok'|'incompatible'|'invalid', range?:string, reason?:string, source:string}}
+ */
+function rangeVerdict(target, value, source) {
+  if (typeof value !== 'string') return { status: 'invalid', reason: 'engines-dsh-not-string', source };
+  const range = value.trim();
+  if (range === '') return { status: 'invalid', reason: 'empty-range', source };
+  if (range.startsWith('workspace:')) return { status: 'invalid', reason: 'workspace-range', source };
+  if (!parseRange(range)) return { status: 'invalid', reason: 'invalid-range', source };
+  return satisfies(target, range, { includePrerelease: true })
+    ? { status: 'ok', range, source }
+    : { status: 'incompatible', range, reason: 'range-not-satisfied', source };
+}
+
+/**
+ * 读取作者声明的发布映射，例如
+ * `{ "0.2.2-rc.5": "compatible", "0.2.1-rc.2+": "compatible" }`。
+ *
+ * 键表示单个版本；以 `+` 结尾时表示该版本及其之后的所有版本。命中多个键时取
+ * 最高的一个。只有 `compatible` 和 `incompatible` 两个值携带结论，其他值一律
+ * 忽略，让未知写法退回 unknown，而不是静默放行一次更新。
+ * @param {ParsedVersion} target
+ * @param {unknown} map
+ */
+function releaseVerdict(target, map) {
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return null;
+  let best = null;
+  for (const [rawKey, rawValue] of Object.entries(map)) {
+    if (typeof rawValue !== 'string') continue;
+    const declared = rawValue.trim().toLowerCase();
+    if (declared !== 'compatible' && declared !== 'incompatible') continue;
+    const key = rawKey.trim();
+    const open = key.endsWith('+');
+    const base = parse(open ? key.slice(0, -1).trim() : key);
+    if (!base) continue;
+    const order = compare(target, base);
+    if (open ? order < 0 : order !== 0) continue;
+    if (!best || compare(base, best.base) > 0) best = { base, declared, key };
+  }
+  if (!best) return null;
+  return best.declared === 'compatible'
+    ? { status: 'ok', range: best.key, source: COMPAT_SOURCES.declared, declaredRelease: best.key }
+    : {
+      status: 'incompatible',
+      range: best.key,
+      reason: 'declared-incompatible',
+      source: COMPAT_SOURCES.declared,
+      declaredRelease: best.key,
+    };
+}
+
+/**
+ * 四层契约中的版本层：engines.dsh 优先；否则看 @deepseek-ai/dsh* peer；
+ * 宿主契约缺失时才参考作者声明的 dsh.engines.dsh 与 dsh.compatibility。
  * @param {Record<string, any>|null|undefined} manifest
  * @param {string} targetCore
- * @returns {{status:'ok'|'unknown'|'incompatible'|'invalid', range?:string, reason?:string}}
+ * @returns {{status:'ok'|'unknown'|'incompatible'|'invalid', range?:string, reason?:string, source?:string}}
  */
 export function compat(manifest, targetCore) {
   const target = parse(targetCore);
@@ -36,15 +108,9 @@ export function compat(manifest, targetCore) {
     }
     if (engines.dsh !== undefined) {
       if (typeof engines.dsh !== 'string') {
-        return { status: 'invalid', reason: 'engines-dsh-not-string' };
+        return { status: 'invalid', reason: 'engines-dsh-not-string', source: COMPAT_SOURCES.engines };
       }
-      const range = engines.dsh.trim();
-      if (range === '') return { status: 'invalid', reason: 'empty-range' };
-      if (range.startsWith('workspace:')) return { status: 'invalid', reason: 'workspace-range' };
-      if (!parseRange(range)) return { status: 'invalid', reason: 'invalid-range' };
-      return satisfies(target, range, { includePrerelease: true })
-        ? { status: 'ok', range }
-        : { status: 'incompatible', range, reason: 'range-not-satisfied' };
+      return rangeVerdict(target, engines.dsh, COMPAT_SOURCES.engines);
     }
   }
 
@@ -58,7 +124,7 @@ export function compat(manifest, targetCore) {
       let matchedRange = '';
       for (const [name, range] of dshPeers) {
         if (typeof range !== 'string' || range.trim() === '') {
-          return { status: 'invalid', reason: `empty-peer-range:${name}` };
+          return { status: 'invalid', reason: `empty-peer-range:${name}`, source: COMPAT_SOURCES.peers };
         }
         const trimmed = range.trim();
         if (trimmed.startsWith('workspace:')) {
@@ -66,14 +132,35 @@ export function compat(manifest, targetCore) {
           continue;
         }
         if (!parseRange(trimmed)) {
-          return { status: 'invalid', reason: `invalid-peer-range:${name}` };
+          return { status: 'invalid', reason: `invalid-peer-range:${name}`, source: COMPAT_SOURCES.peers };
         }
         if (!satisfies(target, trimmed, { includePrerelease: true })) {
-          return { status: 'incompatible', range: trimmed, reason: `peer-not-satisfied:${name}` };
+          return {
+            status: 'incompatible',
+            range: trimmed,
+            reason: `peer-not-satisfied:${name}`,
+            source: COMPAT_SOURCES.peers,
+          };
         }
         matchedRange = matchedRange || trimmed;
       }
-      return { status: 'ok', range: matchedRange };
+      return { status: 'ok', range: matchedRange, source: COMPAT_SOURCES.peers };
+    }
+  }
+
+  // 作者声明的兜底：宿主不读这两个字段，因此这里的结论永远不会与它冲突。
+  const dshField = manifest.dsh && typeof manifest.dsh === 'object' && !Array.isArray(manifest.dsh)
+    ? manifest.dsh
+    : null;
+  if (dshField?.engines && typeof dshField.engines === 'object' && dshField.engines.dsh !== undefined) {
+    return rangeVerdict(target, dshField.engines.dsh, COMPAT_SOURCES.nestedEngines);
+  }
+  const declaredCompat = dshField?.compatibility;
+  if (declaredCompat && typeof declaredCompat === 'object' && !Array.isArray(declaredCompat)) {
+    const fromReleases = releaseVerdict(target, declaredCompat.dshReleases);
+    if (fromReleases) return fromReleases;
+    if (declaredCompat.dsh !== undefined) {
+      return rangeVerdict(target, declaredCompat.dsh, COMPAT_SOURCES.declared);
     }
   }
 

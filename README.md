@@ -6,7 +6,7 @@
 > 状态：**Windows + nightly 早期预览（Beta）**<br>
 > 目标：一个按钮完成 Harness 版本更新，为可验证的插件选择兼容版本，并在失败时恢复核心与 profile；无法确认兼容性的插件保持当前版本。
 
-**当前状态：`dsh-update-core@0.3.17` 与 `dsh-update-core-plugin@0.2.16` 可运行、可测试、可复用，仅支持 Windows x64。** 162 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
+**当前状态：`dsh-update-core@0.3.18` 与 `dsh-update-core-plugin@0.2.17` 可运行、可测试、可复用，仅支持 Windows x64。** 173 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
 
 ### 当前公开预览边界
 
@@ -136,7 +136,7 @@ node src/cli.mjs status --home <dir>
 | `src/profile-store.mjs` | 以 `cordis.patch.yml` 为唯一事实来源写 `disabled: true`，保留注释/行尾/缩进，`enable` 逐字节恢复 |
 | `src/journal.mjs` | fsync 原子写、7 状态迁移、终端归档、启动恢复判定、staging 证据 |
 | `src/watchdog.mjs` / `src/watchdog-helper.mjs` | 武装、心跳、截止时间、版本判定；detached helper 在主进程失联时按 journal 回滚 |
-| `src/plugin-gate.mjs` | `engines.dsh` / peer 判定、五种处置、staging 回填、证据式禁用 |
+| `src/plugin-gate.mjs` | `engines.dsh` / peer 判定（含作者声明兜底）、五种处置、staging 回填、证据式禁用 |
 | `src/backends/npm.mjs` | dist-tag、SRI、目标 Node/OS/CPU 预检、staging 安装与启动探测、ProfileStore、原子切换、快照回滚、pnpm/allowBuilds |
 | `src/backends/electron-updater.mjs` | 桌面 autoUpdater 与 Coordinator 适配；`delegated` 不提交事务 |
 | `src/backends/fake.mjs` | 全阶段故障注入，供测试、CLI 和 live 原型 |
@@ -420,7 +420,7 @@ import { UpdateOrchestrator, UpdateJournal, Watchdog, PluginGate, NpmBackend } f
 ### 3.4 适用理由总结
 
 - **对用户：** 一个按钮，不需要理解 pnpm、profile、`engines.dsh`；升级前能看到「会发生什么」，失败能看到「已经回滚」。
-- **对插件作者：** 兼容规则不变，仍然是 `engines.dsh` / peer；更新器不会静默卸载插件，只会禁用并给出恢复路径。
+- **对插件作者：** 兼容规则不变，仍然是 `engines.dsh` / peer；没有宿主契约时，作者已经写在 `dsh.engines.dsh` 或 `dsh.compatibility.dshReleases` 里的声明也会被读取，不再一律判为未知；更新器不会静默卸载插件，只会禁用并给出恢复路径。
 - **对产品团队：** 复用成熟组件，控制关键路径；可以逐步增加契约规则、灰度、企业镜像，而不锁定某个社区插件。
 
 ---
@@ -792,21 +792,39 @@ $DSH_HOME/
 
 | 层 | 契约 | 检查方式 | 失败后果 |
 |---|---|---|---|
-| 版本 | `engines.dsh`，否则 `@deepseek-ai/dsh*` peer 范围 | `semver.satisfies`，预发布参与匹配 | 启动器拒绝加载；更新器硬阻断/禁用 |
+| 版本 | `engines.dsh`，否则 `@deepseek-ai/dsh*` peer 范围；都没有时参考作者声明的 `dsh.engines.dsh` / `dsh.compatibility` | `semver.satisfies`，预发布参与匹配 | 启动器拒绝加载；更新器硬阻断/禁用 |
 | 模块 | `dsh.bundle.patch` 可解析；入口可 import；`inject` 服务存在；client `inject` 包存在 | `--dump-config` + staging 启动 | 插件 FAILED；禁用或回滚 |
 | 配置 | Config schema 兼容；patch 行 id 仍存在；用户覆盖仍有效 | `--dump-config-schema` + JSON Schema | 启动失败或配置失效；阻断/迁移 |
 | 数据 | Session 格式、插件自有存储 schema | `SESSION_FORMAT_VERSION` + 插件迁移声明 | 旧核心读不回；禁止跨格式回滚 |
 
 ### 6.2 兼容性判定算法
 
-**优先级（与 dsh 启动器一致）：**
+判定分成两类来源，顺序固定，**前者永远不被后者放宽**。
+
+**A. 宿主契约（dsh 自身会强制执行，结论权威）**
 
 1. 清单声明了 `engines.dsh`：**只由该范围决定**，忽略 `peerDependencies`。
 2. 否则检查 `peerDependencies` 中每个 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*` 的范围；`workspace:^` / `workspace:~` / `workspace:*` 视为指向同一运行时。
-3. 两者都没有：不施加版本约束（unknown），但必须通过 staging 启动自检。
-4. 空范围、非法范围、`engines.dsh` 中的 `workspace:` 值：视为不兼容。
-5. 预发布版本参与范围匹配；`semver.satisfies(target, range, { includePrerelease: true })`。
-6. `engines` 不是对象、`engines.dsh` 不是字符串：清单格式错误，直接拒绝。
+3. 空范围、非法范围、`engines.dsh` 中的 `workspace:` 值：视为不兼容。
+4. `engines` 不是对象、`engines.dsh` 不是字符串：清单格式错误，直接拒绝。
+
+`@deepseek-ai/dsh-app-boot` 用同一套规则在启动时检查并跳过不满足的组合包，因此 A 类的结论不能放宽——否则会出现「更新器放行、重启后宿主跳过该插件」。
+
+**B. 作者声明（dsh 不读，仅作兜底）**
+
+宿主契约缺失时，才依次参考作者自己声明的字段。它们只能把 `unknown` 变成明确结论，永远无法覆盖 A 类结论：
+
+1. `dsh.engines.dsh`：与顶层 `engines.dsh` 同格式的 SemVer 范围，按其自身严格度解析。
+2. `dsh.compatibility.dshReleases`：发布映射，键为精确版本，以 `+` 结尾表示「该版本及其之后」；命中多个键时取最高者。值只有 `compatible` / `incompatible` 携带结论，其他值一律忽略（退回 `unknown`，不会静默放行）。
+3. `dsh.compatibility.dsh`：SemVer 范围，作为发布映射未命中时的最后兜底。
+
+B 类字段目前 DSH 本体并不读取（`@deepseek-ai/dsh-package-manifest` 明确标注「兼容性仅作声明」），所以采用它不会与宿主行为冲突：没有宿主契约可冲突。
+
+**默认无约束（`unknown`）：**
+
+- 两者都没有：不施加版本约束，但必须通过 staging 启动自检。
+- 候选新版为 `unknown` 时保持当前版本并标记「待验证」，不自动更新。
+- 已装版本为 `unknown` 时不算硬阻断，不会阻止核心更新。
 
 **插件版本选择：**
 
@@ -826,7 +844,7 @@ function pickPluginVersion(versions: Version[], targetCore: string) {
 
 - **硬阻断：** `@deepseek-ai/*` 包、profile 的 core 行、native 模块 ABI 不匹配、必需的 bundle patch 无法解析、会话格式跨代且用户拒绝备份。
 - **软阻断：** 可选第三方插件没有兼容版本；可以禁用后继续，但必须让用户确认。
-- **警告：** 插件没有声明任何范围；允许，但 staging 启动必须通过，并在结果里标记「未声明兼容范围」。
+- **警告：** 插件没有声明任何可判定的范围（含作者声明字段）；允许，但 staging 启动必须通过，并在结果里标记「未声明兼容范围」。
 
 ### 6.3 五种处置动作
 

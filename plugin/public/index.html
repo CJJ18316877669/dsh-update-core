@@ -257,6 +257,13 @@
     $('plugins').innerHTML = data.plan.items.map((item) => {
       let action = '<span class="tag ' + (item.action === 'update' ? 'update' : 'keep') + '">' +
         (item.action === 'update' ? '更新' : '保持') + '</span>';
+      const contract = item.installedContract
+        ? ' <span class="tag" title="兼容结论来源：' + esc(item.installedContract) +
+          (item.installedRange ? ' · ' + esc(item.installedRange) : '') + '">' + esc(item.installedContract) + '</span>'
+        : (item.installedCompatibility === 'unknown'
+          ? ' <span class="tag" title="插件未声明任何可判定的兼容契约">未声明</span>'
+          : '');
+      action += contract;
       if (item.action !== 'update' && (item.installedCompatibility === 'incompatible' || item.installedCompatibility === 'invalid')) {
         action += ' <span class="tag warn">当前版本不兼容</span>';
       }
@@ -272,7 +279,8 @@
       } else if (item.reason === 'source-check-failed') {
         action += ' <span class="tag warn" title="' + esc(item.sourceError || '') + '">源检查失败</span>';
       } else if (item.reason === 'unverified-compatibility') {
-        action += ' <span class="tag warn" title="候选版本 ' + esc(item.candidateVersion || '') + ' 缺少 engines.dsh/peerDependencies 契约">待验证</span>';
+        action += ' <span class="tag warn" title="候选版本 ' + esc(item.candidateVersion || '') +
+          ' 未声明 engines.dsh、DSH peer、dsh.engines.dsh 或 dsh.compatibility，无法判定">待验证</span>';
       }
       return '<tr><td>' + esc(item.name) + '</td><td>' + esc(item.from || '—') + '</td>' +
         '<td>' + esc(item.version || item.to || '不变') + '</td>' +

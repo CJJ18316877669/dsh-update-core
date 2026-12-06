@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  compat, pickPluginVersion, PluginGate, JsonPluginStore, isCorePlugin,
+  compat, pickPluginVersion, PluginGate, JsonPluginStore, isCorePlugin, COMPAT_SOURCES,
 } from '../src/plugin-gate.mjs';
 
 test('compat: engines.dsh wins over peers', () => {
@@ -32,6 +32,95 @@ test('isCorePlugin: prefix must be dsh or dsh-*', () => {
   assert.equal(isCorePlugin({ name: '@deepseek-ai/other-tool' }), false);
   assert.equal(isCorePlugin({ name: 'dsh-plugin-office' }), false);
   assert.equal(isCorePlugin({ name: 'x', protected: true }), true);
+});
+
+test('compat: the host-visible contract is reported and never widened by author fields', () => {
+  // The host enforces engines.dsh alone, so an author's own compatibility map
+  // can neither rescue nor override that verdict.
+  const engines = compat({
+    engines: { dsh: '>=0.3.0' },
+    dsh: { compatibility: { dshReleases: { '0.2.3': 'compatible' } } },
+  }, '0.2.3');
+  assert.equal(engines.status, 'incompatible');
+  assert.equal(engines.source, COMPAT_SOURCES.engines);
+
+  const peers = compat({
+    peerDependencies: { '@deepseek-ai/dsh-session': '>=0.3.0' },
+    dsh: { compatibility: { dshReleases: { '0.2.3': 'compatible' } } },
+  }, '0.2.3');
+  assert.equal(peers.status, 'incompatible');
+  assert.equal(peers.source, COMPAT_SOURCES.peers);
+});
+
+test('compat: falls back to a nested dsh.engines.dsh range when the host sees no contract', () => {
+  const ok = compat({ dsh: { engines: { dsh: '>=0.1.5-rc.1' } } }, '0.2.2-rc.5');
+  assert.equal(ok.status, 'ok');
+  assert.equal(ok.range, '>=0.1.5-rc.1');
+  assert.equal(ok.source, COMPAT_SOURCES.nestedEngines);
+
+  // An author-declared range is read with the same strictness as engines.dsh.
+  assert.equal(compat({ dsh: { engines: { dsh: 'workspace:^' } } }, '0.2.2-rc.5').status, 'invalid');
+  assert.equal(compat({ dsh: { engines: { dsh: '' } } }, '0.2.2-rc.5').status, 'invalid');
+  assert.equal(compat({ dsh: { engines: { dsh: 1 } } }, '0.2.2-rc.5').status, 'invalid');
+  assert.equal(compat({ dsh: { engines: { dsh: '>=0.3.0' } } }, '0.2.2-rc.5').status, 'incompatible');
+});
+
+test('compat: reads a declared release map, including open-ended keys', () => {
+  const map = {
+    '0.2.0-rc.2+': 'compatible',
+    '0.2.2-rc.1+': 'compatible',
+    '0.2.3-alpha.3+': 'compatible',
+  };
+  const ok = compat({ dsh: { compatibility: { dshReleases: map } } }, '0.2.2-rc.5');
+  assert.equal(ok.status, 'ok');
+  assert.equal(ok.source, COMPAT_SOURCES.declared);
+  assert.equal(ok.declaredRelease, '0.2.2-rc.1+');
+
+  // An unlisted release stays unknown instead of borrowing a neighbouring key.
+  assert.equal(compat({ dsh: { compatibility: { dshReleases: map } } }, '0.1.0-rc.1').status, 'unknown');
+});
+
+test('compat: a declared release map can only ever narrow, never silently allow', () => {
+  const declared = (dshReleases) => compat({ dsh: { compatibility: { dshReleases } } }, '0.2.2-rc.5');
+
+  const blocked = declared({ '0.2.2-rc.5': 'incompatible' });
+  assert.equal(blocked.status, 'incompatible');
+  assert.equal(blocked.reason, 'declared-incompatible');
+
+  // Unrecognised values, malformed keys and non-object maps carry no verdict.
+  assert.equal(declared({ '0.2.2-rc.5': 'probably-fine' }).status, 'unknown');
+  assert.equal(declared({ '0.2.2-rc.5': true }).status, 'unknown');
+  assert.equal(declared({ 'not-a-version': 'compatible' }).status, 'unknown');
+  assert.equal(declared([]).status, 'unknown');
+  assert.equal(declared(null).status, 'unknown');
+
+  // The highest matching key wins, so a later "incompatible" overrides an
+  // open-ended "compatible" key that also matches.
+  const overridden = declared({ '0.2.0-rc.1+': 'compatible', '0.2.2-rc.5': 'incompatible' });
+  assert.equal(overridden.status, 'incompatible');
+});
+
+test('compat: a declared dsh range is a last resort after the release map', () => {
+  const fromRange = compat({ dsh: { compatibility: { dsh: '>=0.2.0-rc.2' } } }, '0.2.2-rc.5');
+  assert.equal(fromRange.status, 'ok');
+  assert.equal(fromRange.source, COMPAT_SOURCES.declared);
+
+  const precedence = compat({
+    dsh: { compatibility: { dshReleases: { '0.2.2-rc.5': 'incompatible' }, dsh: '>=0.2.0' } },
+  }, '0.2.2-rc.5');
+  assert.equal(precedence.status, 'incompatible');
+  assert.equal(precedence.declaredRelease, '0.2.2-rc.5');
+});
+
+test('compat: a nested engines field wins over a declared release map', () => {
+  const state = compat({
+    dsh: {
+      engines: { dsh: '>=0.2.0-rc.1' },
+      compatibility: { dshReleases: { '0.2.2-rc.5': 'incompatible' } },
+    },
+  }, '0.2.2-rc.5');
+  assert.equal(state.status, 'ok');
+  assert.equal(state.source, COMPAT_SOURCES.nestedEngines);
 });
 
 test('pickPluginVersion: stable first, skips deprecated, requires compatibility', () => {

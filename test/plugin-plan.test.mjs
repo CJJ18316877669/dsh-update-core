@@ -8,6 +8,7 @@ import {
   checkDesktop,
   chooseDesktopVersion,
   compat,
+  COMPAT_SOURCES,
   createPluginPlan,
   desktopInstallerUrl,
   feedForChannel,
@@ -146,6 +147,112 @@ test('plugin plan: workspace peers retain source compatibility semantics', () =>
   }, '0.2.2-rc.1');
   assert.equal(state.status, 'ok');
   assert.equal(state.range, 'workspace:^');
+});
+
+test('plugin plan: the host-visible contract is reported and never widened by author fields', () => {
+  // dsh itself enforces engines.dsh alone, so an author's own map must not
+  // rescue a range the running host would reject.
+  const engines = compat({
+    engines: { dsh: '>=0.3.0' },
+    dsh: { compatibility: { dshReleases: { '0.2.2-rc.5': 'compatible' } } },
+  }, '0.2.2-rc.5');
+  assert.equal(engines.status, 'incompatible');
+  assert.equal(engines.source, COMPAT_SOURCES.engines);
+
+  const peers = compat({
+    peerDependencies: { '@deepseek-ai/dsh-session': '>=0.3.0' },
+    dsh: { compatibility: { dshReleases: { '0.2.2-rc.5': 'compatible' } } },
+  }, '0.2.2-rc.5');
+  assert.equal(peers.status, 'incompatible');
+  assert.equal(peers.source, COMPAT_SOURCES.peers);
+});
+
+test('plugin plan: falls back to a nested dsh.engines.dsh range when the host sees no contract', () => {
+  // dsh-boot-animation declares its range in dsh.engines.dsh, which neither the
+  // host nor the previous version of this gate read.
+  const manifest = { dsh: { engines: { dsh: '>=0.1.5-rc.1' } } };
+  const state = compat(manifest, '0.2.2-rc.5');
+  assert.equal(state.status, 'ok');
+  assert.equal(state.source, COMPAT_SOURCES.nestedEngines);
+  assert.equal(compat({ dsh: { engines: { dsh: '>=0.3.0' } } }, '0.2.2-rc.5').status, 'incompatible');
+  assert.equal(compat({ dsh: { engines: { dsh: 'workspace:^' } } }, '0.2.2-rc.5').status, 'invalid');
+});
+
+test('plugin plan: an unverified candidate becomes a real verdict from a declared release map', () => {
+  // dsh-context publishes dsh.compatibility.dshReleases with open-ended keys.
+  const declared = {
+    dsh: { compatibility: { dshReleases: { '0.2.2-rc.1+': 'compatible' } } },
+  };
+  assert.equal(compat(declared, '0.2.2-rc.5').status, 'ok');
+  assert.equal(compat(declared, '0.2.2-rc.5').source, COMPAT_SOURCES.declared);
+  assert.equal(compat(declared, '0.2.3-alpha.4').status, 'ok');
+
+  // A release the map does not list stays unknown, and the plan keeps it.
+  const plan = createPluginPlan(
+    { 'dsh-a': '1.0.0' },
+    new Map([['dsh-a', { version: '1.0.0', ...declared }]]),
+    new Map([['dsh-a', [{ version: '1.1.0', manifest: { dsh: { compatibility: { dshReleases: { '0.2.2-rc.1+': 'compatible' } } } } }]]]),
+    '0.2.2-rc.5',
+    new Set(['dsh-a']),
+  );
+  assert.equal(plan.updates, 1);
+  assert.equal(plan.items[0].reason, 'compatible-newer-version');
+  assert.equal(plan.items[0].installedCompatibility, 'ok');
+  assert.equal(plan.unverifiedTargets.length, 0);
+});
+
+test('plugin plan: a declared release map can narrow a candidate but never silently allow one', () => {
+  const blocked = compat({ dsh: { compatibility: { dshReleases: { '0.2.2-rc.5': 'incompatible' } } } }, '0.2.2-rc.5');
+  assert.equal(blocked.status, 'incompatible');
+  assert.equal(blocked.reason, 'declared-incompatible');
+
+  // Unrecognised values or malformed keys carry no verdict.
+  assert.equal(compat({ dsh: { compatibility: { dshReleases: { '0.2.2-rc.5': 'probably' } } } }, '0.2.2-rc.5').status, 'unknown');
+  assert.equal(compat({ dsh: { compatibility: { dshReleases: { 'nope': 'compatible' } } } }, '0.2.2-rc.5').status, 'unknown');
+});
+
+test('plugin plan: a declared contract can add a block but never removes one the host enforces', () => {
+  // Open-ended keys are the author's own claim about later releases, so a
+  // target the map covers still resolves. This never widens core-update
+  // gating: an `unknown` plugin is already not a blocker, and a plugin the
+  // host rejects keeps its host verdict.
+  const open = createPluginPlan(
+    { 'dsh-a': '1.0.0' },
+    new Map([['dsh-a', {
+      version: '1.0.0',
+      dsh: { compatibility: { dshReleases: { '0.2.2-rc.1+': 'compatible' } } },
+    }]]),
+    new Map([['dsh-a', []]]),
+    '0.3.0',
+  );
+  assert.equal(open.blockers.length, 0);
+
+  // A declaration that marks the target as incompatible does produce a block.
+  const declared = createPluginPlan(
+    { 'dsh-a': '1.0.0' },
+    new Map([['dsh-a', {
+      version: '1.0.0',
+      dsh: { compatibility: { dshReleases: { '0.3.0': 'incompatible' } } },
+    }]]),
+    new Map([['dsh-a', []]]),
+    '0.3.0',
+  );
+  assert.equal(declared.blockers.length, 1);
+  assert.equal(declared.blockers[0].status, 'incompatible');
+
+  // The host's own verdict always wins over a conflicting declaration.
+  const enforced = createPluginPlan(
+    { 'dsh-a': '1.0.0' },
+    new Map([['dsh-a', {
+      version: '1.0.0',
+      engines: { dsh: '>=0.3.0' },
+      dsh: { compatibility: { dshReleases: { '0.3.0': 'compatible' } } },
+    }]]),
+    new Map([['dsh-a', []]]),
+    '0.2.2-rc.5',
+  );
+  assert.equal(enforced.blockers.length, 1);
+  assert.equal(enforced.items[0].installedCompatibility, 'incompatible');
 });
 
 test('desktop feed: accepts the folded URL and sha512 blocks used by the official feed', () => {

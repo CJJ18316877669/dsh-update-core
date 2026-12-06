@@ -2,6 +2,22 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.18] - 2026-12-06
+
+### Added
+
+- The compatibility gate now also reads author-declared fields when the running host has no version contract of its own. An own `dsh.engines.dsh` SemVer range is read with the same strictness as top-level `engines.dsh`, and `dsh.compatibility.dshReleases` is read as a release map whose keys name one release or, when ending in `+`, that release and every later one; the highest matching key wins. `dsh.compatibility.dsh` is the last resort when the map misses. None of these fields is read by DSH itself today, so a verdict from them cannot contradict the host: it can only turn `unknown` into a real answer.
+- The plan reports the contract each verdict came from (`engines.dsh`, `peerDependencies`, `dsh.engines.dsh` or `dsh.compatibility`) plus the matched range, and the settings page shows both next to every plugin. Four plugins that were previously "unverified" on the reference profile — including `dsh-boot-animation`, which declares `dsh.engines.dsh` and no top-level `engines.dsh` — now resolve to a real verdict.
+
+### Changed
+
+- The host's own verdict still wins unconditionally. `engines.dsh` and `@deepseek-ai/dsh*` peers decide alone and are never widened by an author declaration, because `@deepseek-ai/dsh-app-boot` enforces exactly those and skips a bundle it rejects. Only the absence of both opens the declared fallbacks.
+- A declared release map can only ever narrow: an unrecognised value, a malformed key or a non-object map carries no verdict and falls back to `unknown` instead of silently allowing an update.
+
+### Tests
+
+- Added coverage for the host-authority boundary, nested `dsh.engines.dsh`, open-ended release keys, precedence between the two declared fields, malformed declarations, and the resulting plan verdicts; **173/173** pass.
+
 ## [0.3.17] - 2026-11-15
 
 ### Fixed

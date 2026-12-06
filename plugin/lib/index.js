@@ -33,6 +33,12 @@ import { UpdateGate } from './gate.mjs';
 import { parse } from './vendor/semver.mjs';
 import { acquireRunLock, readRunLock, refreshRunLock, releaseRunLock, touchRunLock } from './run-lock.mjs';
 import { backupProfileConfig } from './profile-backup.mjs';
+import {
+  hotUpdateCapability,
+  selectPluginUpdates,
+  watchUpdateProgress,
+} from './hot-update.mjs';
+import { runPluginUpdate } from './plugin-update.mjs';
 import { pruneUpdateArtifacts } from './retention.mjs';
 import { PLUGIN_VERSION, PLUGIN_USER_AGENT } from './version.mjs';
 
@@ -256,6 +262,21 @@ function pnpmPath(paths, exe) {
   return candidates.find((candidate) => existsSync(candidate)) || candidates[0];
 }
 
+export function subsetPlanForRestart(plan, only) {
+  const { selected } = selectPluginUpdates(plan, only);
+  const chosen = new Set(selected.map((item) => item.name));
+  const items = (plan.items || []).map((item) => (
+    item.action === 'update' && !chosen.has(item.name)
+      ? { ...item, action: 'keep', to: null, reason: 'not-selected' }
+      : item
+  ));
+  return {
+    items,
+    updates: items.filter((item) => item.action === 'update').length,
+    keeps: items.filter((item) => item.action === 'keep').length,
+  };
+}
+
 function helperExecutable(desktopExe) {
   const bundledNode = join(dirname(desktopExe), 'resources', 'runtime', 'primary-runtime', 'dependencies', 'node', 'bin', 'node.exe');
   if (existsSync(bundledNode)) return bundledNode;
@@ -314,6 +335,9 @@ export function mountRoutes(webServer, config = {}) {
   const lockPath = join(updatesDir, 'update.lock');
   const token = randomBytes(24).toString('hex');
   const gate = new UpdateGate();
+  const hot = hotUpdateCapability(config.ctx);
+  // A plugin-only hot run replaces this very plugin's neighbours, so it never
+  // publishes its own module graph. It only needs a Desktop that is idle.
   let cache = null;
   let cacheAt = 0;
 
@@ -361,7 +385,25 @@ export function mountRoutes(webServer, config = {}) {
     const exe = config.desktopExe || await findDesktopExe();
     if (!exe) throw new Error('未找到已安装的 DeepSeek Harness Desktop');
     const current = await readDesktopVersion(exe);
-    const core = await checkDesktop({ currentVersion: current, feedUrl: config.feedUrl });
+    // A plugin-only update must not require the core feed: an unreachable or
+    // unpublished feed would otherwise hide every available plugin update.
+    let core;
+    let coreError = null;
+    try {
+      core = await checkDesktop({ currentVersion: current, feedUrl: config.feedUrl });
+    } catch (error) {
+      coreError = error instanceof Error ? error.message : String(error);
+      core = {
+        current: current || null,
+        version: current || null,
+        update: false,
+        installerUrl: null,
+        sha512: null,
+        channel: null,
+        feedUnavailable: true,
+        reason: coreError,
+      };
+    }
     const targetCore = core.update ? core.version : current;
     const ignored = await readIgnored(paths);
     const plan = await buildPlan({
@@ -411,14 +453,154 @@ export function mountRoutes(webServer, config = {}) {
         : null,
       sourceWarnings: plan.sourceWarnings || [],
       unverifiedTargets: plan.unverifiedTargets || [],
+      coreError,
       autoCheckHours: Number(config.autoCheckHours ?? 6),
       autoApply: config.autoApply === true,
       checkedAt: new Date().toISOString(),
       updateAvailable: (core.update || plan.updates > 0),
+      // Plugin-only updates run in the live process, so only the update actions
+      // that the manager can replace without a restart are offered here.
+      pluginUpdate: {
+        available: hot.ok,
+        reason: hot.reason || null,
+        count: (plan.items || []).filter((item) => item.action === 'update').length,
+        hotCount: (plan.items || []).filter((item) => (
+          item.action === 'update' && item.source === 'registry'
+        )).length,
+      },
       running: gate.busy || processLock.active || Boolean(activeRun && !activeRun.stale),
     };
     cacheAt = Date.now();
     return cache;
+  }
+
+  /**
+   * Update plugins without touching the core.
+   *
+   * Registry packages are replaced in the live process through the Plugin
+   * Manager, so the Desktop keeps running and the user keeps their editing
+   * state. Anything else (Git, `file:`, or no HMR) is handed to the same
+   * restarting helper the full update uses, narrowed to the chosen packages.
+   */
+  async function startPluginUpdate(options = {}) {
+    if (!gate.tryAcquire()) throw httpError('更新或回滚已在进行中', 409);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    try {
+      const active = await readActiveRun();
+      const processLock = await readRunLock(lockPath);
+      if (active && !active.stale) throw httpError('已有更新正在进行，请等待完成', 409);
+      if (processLock.active) throw httpError('已有更新进程正在运行', 409);
+
+      const snapshot = await status(true);
+      const { selected, unknown } = selectPluginUpdates(snapshot.plan, options.names);
+      if (unknown.length > 0) {
+        throw httpError(`以下插件没有待执行的更新：${unknown.join(', ')}`, 409);
+      }
+      if (selected.length === 0) throw httpError('没有待更新的插件', 409);
+
+      const inPlace = hot.ok ? selected.filter((item) => item.source === 'registry') : [];
+      const deferred = selected.filter((item) => !inPlace.includes(item));
+
+      if (inPlace.length === 0) {
+        // Nothing can be swapped in place: hand these packages to the
+        // restarting helper, which owns its own gate and lock. Its plan is
+        // resolved against the *installed* core, so a pending core update is
+        // not installed as part of a plugin-only request.
+        gate.release();
+        const restarted = await startUpdate({
+          only: selected.map((item) => item.name),
+          acceptIncompatible: true,
+        });
+        return { ...restarted, mode: 'restart', pluginOnly: true };
+      }
+
+      const runDir = join(updatesDir, stamp);
+      await mkdir(runDir, { recursive: true });
+      const resultPath = join(runDir, 'result.json');
+      const startedAt = new Date().toISOString();
+      const writer = new SerialJsonWriter(resultPath, writeJson);
+      const writeResult = (extra) => writer.write({
+        startedAt,
+        ...extra,
+        updatedAt: new Date().toISOString(),
+      });
+      await writeJson(resultPath, {
+        state: 'preparing',
+        message: '正在准备插件更新…',
+        pluginOnly: true,
+        startedAt,
+      });
+      await writeJson(join(updatesDir, 'active-run.json'), { run: stamp, resultPath, startedAt });
+      cache = null;
+      const requestId = `plugin-${stamp}`;
+      const run = async () => {
+        await writeResult({
+          state: 'updating-plugins',
+          message: `正在更新 ${inPlace.length} 个插件…`,
+          pluginOnly: true,
+          updates: selected.map((item) => ({ name: item.name, from: item.from, to: item.to })),
+        });
+        await writer.flush();
+        const detach = watchUpdateProgress(
+          config.ctx,
+          requestId,
+          (text) => { void writeResult({ state: 'updating-plugins', message: '正在安装插件…', log: text }); },
+          (step) => { void writeResult({ state: 'updating-plugins', message: `插件更新阶段：${step}` }); },
+        );
+        try {
+          const outcome = await runPluginUpdate({
+            items: inPlace,
+            manager: hot.manager,
+            profileDir: paths.profileDir,
+            requestId,
+          });
+          if (!outcome.ok) {
+            await writeResult({
+              state: 'failed',
+              message: outcome.detail || '插件更新失败',
+              pluginOnly: true,
+              mode: outcome.mode,
+              updated: outcome.updated,
+              failed: outcome.failed || null,
+            });
+            return;
+          }
+          const deferredNames = deferred.map((item) => item.name);
+          await writeResult({
+            state: 'succeeded',
+            message: deferredNames.length > 0
+              ? `${outcome.detail}；另有 ${deferredNames.join('、')} 需要重启后生效，请用「一键更新并重启」`
+              : outcome.detail,
+            pluginOnly: true,
+            mode: outcome.mode,
+            updated: outcome.updated,
+            restartRequired: deferredNames.length > 0 ? deferredNames : null,
+            appHealthy: true,
+          });
+        } catch (error) {
+          await writeResult({
+            state: 'failed',
+            message: error instanceof Error ? error.message : String(error),
+            pluginOnly: true,
+          }).catch(() => {});
+        } finally {
+          detach();
+          await writer.flush().catch(() => {});
+          // The plugin plan changed on disk during this run. Dropping the cache
+          // here makes the next status read see the new versions immediately
+          // instead of repeating the pre-update plan for one cache window.
+          cache = null;
+          gate.release();
+          await releaseRunLock(lockPath, stamp).catch(() => {});
+        }
+      };
+      void run();
+      return { accepted: true, run: stamp, resultPath, runDir, pluginOnly: true, mode: 'hot' };
+    } catch (error) {
+      gate.release();
+      cache = null;
+      throw error;
+    }
   }
 
   async function startUpdate(options = {}) {
@@ -442,6 +624,29 @@ export function mountRoutes(webServer, config = {}) {
         throw httpError(snapshot.blockReason, 409);
       }
       if (!snapshot.updateAvailable) throw httpError('已经是最新版本，无需更新', 409);
+      // A plugin-only request never installs a core, even when one is pending:
+      // replacing the Desktop is exactly what the caller chose to avoid.
+      const installCore = !options.only && snapshot.core.update;
+      // The restarting helper reinstalls every `action: 'update'` item, so a
+      // plugin-only run has to hand it a plan narrowed to the chosen packages
+      // and resolved against the *installed* core, not the pending one.
+      let basePlan = snapshot.plan;
+      if (options.only) {
+        basePlan = await buildPlan({
+          profileDir: paths.profileDir,
+          targetCore: snapshot.current,
+          registry: config.registry || process.env.DSH_UPDATE_REGISTRY || undefined,
+          ignored: await readIgnored(paths),
+          githubToken: config.githubToken,
+          cacheFile: join(updatesDir, 'github-cache.json'),
+        });
+      }
+      const plan = options.only
+        ? { ...basePlan, ...subsetPlanForRestart(basePlan, options.only) }
+        : basePlan;
+      if (options.only && plan.updates === 0) {
+        throw httpError('所选插件在当前核心下没有可执行的更新', 409);
+      }
 
       const runDir = join(updatesDir, stamp);
       const backupDir = join(runDir, 'profile-backup');
@@ -469,7 +674,7 @@ export function mountRoutes(webServer, config = {}) {
         let installer = '';
         let rollbackInstaller = '';
         try {
-          if (snapshot.core.update) {
+          if (installCore) {
             if (!snapshot.core.installerUrl) throw new Error('官方 feed 没有安装包地址');
             if (!snapshot.core.sha512) throw new Error('官方 feed 没有安装包 sha512');
             installer = await downloadVerified(
@@ -510,19 +715,32 @@ export function mountRoutes(webServer, config = {}) {
           }
 
           await backupProfileConfig(paths.profileDir, backupDir);
+          // Only a run that actually replaces the core owns the core rollback
+          // point. Writing it unconditionally made a plugin-only run record
+          // `currentBefore` as the version that was never replaced and null out
+          // `rollbackInstaller`, which silently destroyed the core rollback
+          // point of an earlier core update.
+          const previousCoreState = installCore ? null : await readCoreState(paths);
           await writeCoreState(paths, {
-            currentBefore: snapshot.current,
-            targetVersion: snapshot.plan.targetCore,
+            currentBefore: installCore
+              ? snapshot.current
+              : (previousCoreState?.currentBefore || snapshot.current),
+            targetVersion: installCore
+              ? plan.targetCore
+              : (previousCoreState?.targetVersion || plan.targetCore),
             rollbackExe: snapshot.exe,
-            rollbackInstaller: snapshot.core.update ? (rollbackInstaller || null) : null,
+            rollbackInstaller: installCore
+              ? (rollbackInstaller || null)
+              : (previousCoreState?.rollbackInstaller || null),
             rollbackPackage: join(backupDir, 'package.json'),
             profileBackup: backupDir,
             lastRun: stamp,
+            coreUpdated: installCore,
           });
-          await writeJson(planPath, snapshot.plan);
+          await writeJson(planPath, plan);
           await writeResult({ state: 'starting', message: '安装包已就绪，正在关闭 Desktop 并启动更新…' });
           await writer.flush();
-          await writeLastPlan(paths, stamp, snapshot.plan);
+          await writeLastPlan(paths, stamp, plan);
           const helper = await spawnHelper([
             '--run', stamp,
             '--exe', snapshot.exe,
@@ -749,6 +967,27 @@ export function mountRoutes(webServer, config = {}) {
     },
     {
       kind: 'exact',
+      path: '/dsh-update/api/plugins/update',
+      handler: async (request, response) => {
+        if (request.method !== 'POST') return send(response, 405, { error: 'method not allowed' });
+        if (!authorize(request, response)) return;
+        try {
+          const body = await readBody(request);
+          if (body.confirm !== true) return send(response, 422, { error: 'confirmation required' });
+          const names = Array.isArray(body.names) ? body.names : undefined;
+          if (names !== undefined && names.some((name) => !safePackageName(name))) {
+            return send(response, 400, { error: 'valid package names required' });
+          }
+          send(response, 202, await startPluginUpdate({ names }));
+        } catch (error) {
+          send(response, error?.status || 500, {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      },
+    },
+    {
+      kind: 'exact',
       path: '/dsh-update/api/rollback',
       handler: async (request, response) => {
         if (request.method !== 'POST') return send(response, 405, { error: 'method not allowed' });
@@ -843,7 +1082,9 @@ export async function apply(ctx, config = {}) {
   cleanupTimer.unref?.();
   ctx.inject(['webServer'], (host) => {
     host.effect(() => {
-      const disposers = mountRoutes(host.webServer, config);
+      // The plugin manager and HMR are what make a plugin update possible
+      // without restarting; resolve them from this context, never from config.
+      const disposers = mountRoutes(host.webServer, { ...config, ctx });
       return () => { for (const dispose of disposers) dispose(); };
     }, 'dsh-update-core-plugin: routes');
   });

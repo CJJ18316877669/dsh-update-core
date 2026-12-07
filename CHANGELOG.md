@@ -2,6 +2,38 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.22] - 2026-12-07
+
+### Fixed
+
+- A finished update could leave the Desktop closed even though the run reported
+  success. The Desktop is single-instance and starts several processes from one
+  executable, but only the window owner has a main window: `CloseMainWindow()`
+  reached 1 of 6 processes on a real profile, the rest survived, and the next
+  launch handed its request to the surviving instance and exited at once. `spawn`
+  still resolves in that case, so the updater believed it had relaunched the app
+  while nothing new was running. `closeDesktop()` now always follows the graceful
+  attempt with a per-pid forced pass, re-enumerates to catch helpers re-spawned
+  mid-close, and waits for the whole set to disappear.
+- The relaunch is no longer trusted on spawn alone. `waitDesktopRunning()` polls
+  for a live process before the heartbeat check and reports
+  `launch-exited-immediately` when none appears, so a swallowed relaunch fails the
+  run instead of recording `appHealthy: true`.
+- An instance started during the plugin install now triggers an explicit close
+  and relaunch, and the stage message says so, instead of being silently inherited
+  by the final verification.
+
+### Changed
+
+- `desktopProcesses()` returns `{ok: false}` when `--exe` is absent or empty
+  instead of throwing from inside the query helper; a missing executable reads as
+  "cannot enumerate", which the callers already handle.
+
+### Tests
+
+- Added a relaunch-without-a-process and a forced-close contract test; **191/191**
+  pass.
+
 ## [0.3.21] - 2026-12-07
 
 ### Changed

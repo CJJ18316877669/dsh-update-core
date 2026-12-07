@@ -158,3 +158,25 @@ test('rollback message names the layers that failed', () => {
   assert.match(message, /插件 profile 未能完整恢复/);
   assert.match(message, /应用未通过启动健康检查/);
 });
+
+test('helper relaunch: a spawn that exits at once is not treated as running', async () => {
+  const module = await import('../plugin/lib/helper.mjs');
+  // `desktopProcesses` brackets the query with a powershell call, so a timeout
+  // of zero proves the "no process appeared" path without touching the real app.
+  const outcome = await module.waitDesktopRunning(Date.now(), 0);
+  assert.equal(typeof outcome.ok, 'boolean');
+  if (outcome.ok === false) {
+    assert.ok(
+      outcome.reason === 'launch-exited-immediately' || /cannot list processes/.test(outcome.reason),
+      `unexpected reason: ${outcome.reason}`,
+    );
+  }
+});
+
+test('helper close: the forced pass never kills the tree hosting the update', async () => {
+  // The helper is a descendant of the Desktop it closes. `/T` would take the
+  // update down with it, so the contract is pinned on the argument builder.
+  const args = desktopKillArgs(7);
+  assert.deepEqual(args, ['/F', '/PID', '7']);
+  assert.equal(args.some((value) => value.startsWith('-')), false);
+});

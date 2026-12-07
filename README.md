@@ -6,7 +6,7 @@
 > 状态：**Windows + nightly 早期预览（Beta）**<br>
 > 目标：一个按钮完成 Harness 版本更新，为可验证的插件选择兼容版本，并在失败时恢复核心与 profile；无法确认兼容性的插件保持当前版本。
 
-**当前状态：`dsh-update-core@0.3.19` 与 `dsh-update-core-plugin@0.2.18` 可运行、可测试、可复用，仅支持 Windows x64。** 189 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
+**当前状态：`dsh-update-core@0.3.22` 与 `dsh-update-core-plugin@0.3.22` 可运行、可测试、可复用，仅支持 Windows x64。** 191 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
 
 ### 当前公开预览边界
 
@@ -80,6 +80,10 @@ Desktop 的定位不依赖固定安装目录：优先使用运行中的进程路
 点击“一键更新并重启”后，更新请求会立即返回，设置页内置的进度条实时显示安装包下载百分比、已下载大小和阶段（下载核心安装包 / 下载回滚安装包 / 关闭 Desktop / 安装核心 / 更新插件 / 启动验证），不再依赖外部窗口。Desktop 重启后，`active-run.json` 与带 PID 存活检测的 `update.lock` 会把尚未结束的运行恢复到设置页。插件启动 detached supervisor，由它管理 helper；helper 异常退出而没有写入终态时，supervisor 会依据持久化的核心/profile 变更标记自动执行一次恢复。核心更新前还会预先下载当前版本的官方安装包，并在本次 run 目录内备份 `package.json`、锁文件、`cordis.patch.yml`、`cordis.yml`、`compatibility.json` 等 profile 配置。恢复优先使用 pnpm 离线存储，每次 run 的回滚点相互隔离；插件启动后会生成旧安装包清理报告，显式开启 `pruneOldArtifacts` 后才执行清理。
 
 启动健康检查要求与本次 run 绑定、且在 10 秒稳定窗口后写入的 `settled` 心跳，同时检查精确核心版本、profile 依赖完整性，并扫描 Desktop 启动日志中的插件激活失败。DSH 目前没有稳定的“全部插件运行时状态”接口；如果宿主不输出警告，该检查仍不能替代宿主的全插件状态报告。
+
+**重启 Desktop 的约束（0.3.22 起强制）。** Desktop 是单实例应用，且由同一个可执行文件启动多个进程（窗口所属进程、GPU、utility、renderer 等）。只有持有主窗口的那一个能响应 `CloseMainWindow()`：在真实 profile 上实测 6 个进程中只有 1 个有效，其余 5 个必须逐个 `taskkill /F /PID`。若残留任意一个，下次启动的新实例会把请求交给残留实例并立即退出，此时 `spawn` 仍返回成功，更新器就会误判为“已重启”。因此关闭分两步并最终校验全部消失：先优雅关闭，再逐 PID 强制结束，随后重新枚举以捕获关闭过程中被重新拉起的子进程。
+
+重启结果也不只依赖 `spawn`：`waitDesktopRunning()` 会在心跳检查之前确认存在存活进程，否则以 `launch-exited-immediately` 判定失败。安装插件期间若出现外部拉起的实例，会先显式关闭再重启，并在阶段消息里说明。
 
 可选配置写在 `~/.dsh/profiles/desktop/cordis.patch.yml` 中：
 

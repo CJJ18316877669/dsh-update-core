@@ -205,6 +205,11 @@ async function launchDesktop(logPath = '') {
 }
 
 async function desktopProcesses() {
+  // Without --exe there is nothing to match, and a missing value must read as
+  // "cannot enumerate" rather than throwing from deep inside a query helper.
+  if (typeof exe !== 'string' || exe.trim() === '') {
+    return { ok: false, error: 'desktop executable path is unknown (--exe missing)' };
+  }
   const escaped = exe.replace(/'/g, "''");
   const script = [
     `$target=[IO.Path]::GetFullPath('${escaped}')`,
@@ -241,6 +246,18 @@ async function waitForDesktopExit(timeoutMs) {
   return desktopProcesses();
 }
 
+/**
+ * Take down every Desktop process, gracefully first and forcibly after.
+ *
+ * A single Electron app runs several processes that share one executable: the
+ * window owner, GPU, utility and renderer helpers. Only the window owner has a
+ * main window, so `CloseMainWindow()` is best effort and the remaining PIDs are
+ * always terminated explicitly. Leaving even one helper alive keeps the running
+ * instance authoritative, and the next launch then exits immediately because
+ * the app is single-instance.
+ *
+ * @returns {Promise<{code: number, stdout: string, stderr: string}>}
+ */
 async function closeDesktop() {
   const initial = await desktopProcesses();
   if (!initial.ok) return { code: 1, stderr: initial.error };
@@ -258,14 +275,24 @@ async function closeDesktop() {
   if (!graceful.ok) return { code: 1, stderr: graceful.error };
   if (graceful.pids.length === 0) return { code: 0, stdout: '', stderr: '' };
 
+  // Force-terminate every survivor, then confirm the whole set is gone. The
+  // second pass catches helpers that a surviving parent re-spawned while the
+  // first pass was running.
   for (const pid of graceful.pids) {
     await run('taskkill', desktopKillArgs(pid), { timeoutMs: 20_000 });
   }
-  const forced = await waitForDesktopExit(Math.max(5_000, CLOSE_TIMEOUT_MS - 10_000));
-  if (!forced.ok) return { code: 1, stderr: forced.error };
-  return forced.pids.length === 0
+  let remaining = await waitForDesktopExit(Math.max(5_000, CLOSE_TIMEOUT_MS - 10_000));
+  if (!remaining.ok) return { code: 1, stderr: remaining.error };
+  if (remaining.pids.length > 0) {
+    for (const pid of remaining.pids) {
+      await run('taskkill', desktopKillArgs(pid), { timeoutMs: 20_000 });
+    }
+    remaining = await waitForDesktopExit(10_000);
+    if (!remaining.ok) return { code: 1, stderr: remaining.error };
+  }
+  return remaining.pids.length === 0
     ? { code: 0, stdout: '', stderr: '' }
-    : { code: 1, stdout: '', stderr: `still running: ${forced.pids.join(',')}` };
+    : { code: 1, stdout: '', stderr: `still running: ${remaining.pids.join(',')}` };
 }
 
 async function installedCoreVersion() {
@@ -334,10 +361,44 @@ async function watchStartupLog(logPath) {
   }
 }
 
+/**
+ * Confirm the app is really running after a launch, not just that spawn resolved.
+ *
+ * The Desktop is single-instance: when any other process of the same executable
+ * is still alive, a freshly spawned instance hands its request to that instance
+ * and exits at once. `spawn` still reports success, so a launch can "succeed"
+ * while no new instance exists. Requiring a live process that started after the
+ * launch is the only reliable proof.
+ *
+ * @param {number} launchedAt Epoch milliseconds taken before the spawn.
+ * @param {number} timeoutMs How long to wait for it to appear.
+ * @returns {Promise<{ok: boolean, pids?: number[], reason?: string}>}
+ */
+async function waitDesktopRunning(launchedAt, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const listing = await desktopProcesses();
+    if (listing.ok && listing.pids.length > 0) {
+      return { ok: true, pids: listing.pids };
+    }
+    if (Date.now() >= deadline) {
+      return {
+        ok: false,
+        reason: listing.ok
+          ? 'launch-exited-immediately'
+          : `cannot list processes: ${listing.error || 'unknown error'}`,
+      };
+    }
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 500));
+  }
+}
+
 async function launchAndVerify() {
   // NSIS may auto-start the installed app before returning. A second start
   // cannot produce a fresh heartbeat because the desktop is single-instance,
-  // so close any leftover instance and always verify a process we launched.
+  // so close every leftover instance and always verify a process we launched.
+  // A surviving helper keeps the old instance authoritative and makes the new
+  // one exit silently, which is why this must be a full close, not a nudge.
   const closed = await closeDesktop();
   if (closed.code !== 0) {
     return { ok: false, reason: `无法关闭安装器启动的 Desktop：${closed.stderr || 'unknown error'}` };
@@ -346,8 +407,18 @@ async function launchAndVerify() {
   const launchedAt = Date.now();
   const logPath = appStartupLogPath();
   await launchDesktop(logPath);
+  const running = await waitDesktopRunning(launchedAt);
+  if (!running.ok) {
+    return {
+      ok: false,
+      reason: running.reason === 'launch-exited-immediately'
+        ? '重新启动的 Desktop 立即退出（可能被同一可执行文件的其他实例接管）'
+        : `无法确认 Desktop 已启动：${running.reason}`,
+      logPath,
+    };
+  }
   const heartbeat = await waitHeartbeat(launchedAt);
-  if (!heartbeat.ok) return heartbeat;
+  if (!heartbeat.ok) return { ...heartbeat, logPath };
   if (logPath) {
     const failures = await watchStartupLog(logPath);
     if (failures.length > 0) {
@@ -359,7 +430,7 @@ async function launchAndVerify() {
       };
     }
   }
-  return { ...heartbeat, startupLog: logPath ? 'ok' : 'unavailable' };
+  return { ...heartbeat, startupLog: logPath ? 'ok' : 'unavailable', pids: running.pids };
 }
 
 async function pnpmInstall(options = {}) {
@@ -705,6 +776,20 @@ async function updateFlow() {
     return;
   }
 
+  // The profile was rewritten while the app was closed. An instance started
+  // during the install holds the single-instance lock and the old module graph,
+  // so the relaunched app could neither start nor show the update. Close again
+  // and require a process we launched ourselves; `launchAndVerify` fails loudly
+  // instead of reporting success when the new instance exits immediately.
+  const residue = await desktopProcesses();
+  if (residue.ok && residue.pids.length > 0) {
+    await save({
+      state: 'verifying-app',
+      message: '检测到更新期间启动的旧实例，正在重新启动以载入新版本…',
+      staleInstances: residue.pids.length,
+    });
+  }
+
   await save({ state: 'verifying-app', message: '正在启动并验证新的 DeepSeek Harness…' });
   const healthy = await launchAndVerify().catch((error) => ({ ok: false, reason: error.message }));
   if (!healthy.ok) {
@@ -717,6 +802,7 @@ async function updateFlow() {
     message: '更新完成：应用已稳定运行，启动日志无插件激活失败，更新插件心跳与 profile 依赖完整性检查通过',
     appHealthy: true,
     startupLog: healthy.startupLog || null,
+    relaunchedPids: healthy.pids || null,
     profileDependencies: 'ok',
   });
   if (installerPath) await unlink(installerPath).catch(() => {});
@@ -766,6 +852,7 @@ export {
   run,
   updatePlugins,
   updateFlow,
+  waitDesktopRunning,
   waitHeartbeat,
   waitVersion,
 };

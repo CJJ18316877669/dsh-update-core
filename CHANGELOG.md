@@ -2,6 +2,30 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.21] - 2026-12-07
+
+### Changed
+
+- The Desktop plugin now shares the project's version number. Until v0.3.20 it
+  tracked its own `0.2.x` line (`v0.3.19` shipped plugin `0.2.18`, `v0.3.20` shipped
+  plugin `0.2.19`), which made the version shown in the plugin manager disagree with
+  the release tag and looked like a failed install. From this release the tag, the
+  root package and `plugin/package.json` all read `0.3.21`, and the plugin asset is
+  `dsh-update-core-plugin-0.3.21.tgz`.
+- `plugin/lib/version.mjs` carries the same number; `test/plugin-api-security.test.mjs`
+  pins it to `plugin/package.json`, so a future bump must update both.
+- `RELEASE.md` records the lockstep rule and the pre-0.3.21 history.
+
+### Compatibility
+
+- No behaviour change. The plugin source is identical to 0.2.19 except for the
+  version string, so a profile already on 0.2.19 gains nothing by upgrading beyond
+  the version alignment.
+
+### Tests
+
+- **189/189** pass.
+
 ## [0.3.20] - 2026-12-07
 
 ### Fixed

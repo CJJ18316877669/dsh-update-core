@@ -2,6 +2,23 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.25] - 2026-12-07
+
+### Fixed
+
+- A Git-sourced update lost the package directory of a monorepo. `withGitRef()`
+  rebuilt the spec from everything before `#` plus the new ref, so
+  `git+<url>#<commit>&path:plugin` became `git+<url>#v0.3.25`. pnpm reads
+  `<url>#<ref>&path:<dir>`, so the installed package would have been the
+  repository root — here the library, not the plugin — and the update would
+  have replaced the plugin with a different package. The ref is now substituted
+  while every other fragment parameter is preserved in order.
+
+### Tests
+
+- Added monorepo Git-ref pinning and plain Git-spec regression coverage;
+  **202/202** pass.
+
 ## [0.3.24] - 2026-12-07
 
 ### Added

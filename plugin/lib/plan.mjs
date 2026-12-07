@@ -181,10 +181,33 @@ export function githubRepoFromSpec(spec) {
   return null;
 }
 
+/**
+ * Replace the ref of a Git spec while keeping its other fragment parameters.
+ *
+ * A monorepo pins both a ref and the package directory:
+ * `git+<url>#<commit>&path:plugin`. Rebuilding the spec from its base and the
+ * new ref would drop `path:`, and pnpm would then resolve the repository root —
+ * a different package entirely. Every parameter except the ref is preserved in
+ * its original order.
+ *
+ * @param {string} spec The recorded Git spec.
+ * @param {string} ref The ref to pin.
+ * @returns {string} The spec pinned to `ref`.
+ */
 function withGitRef(spec, ref) {
   if (typeof spec !== 'string' || !ref) return spec;
-  const base = spec.replace(/#.*$/, '');
-  return `${base}#${ref}`;
+  const hash = spec.indexOf('#');
+  const base = hash === -1 ? spec : spec.slice(0, hash);
+  const fragment = hash === -1 ? '' : spec.slice(hash + 1);
+  if (!fragment) return `${base}#${ref}`;
+  const parameters = fragment.split('&');
+  // `path:` names the package directory; it is never the ref. Everything else
+  // in the fragment is the old ref (a commit, tag, or branch).
+  const kept = parameters.filter((part) => part.startsWith('path:'));
+  const hasPath = kept.length > 0;
+  if (!hasPath) return `${base}#${ref}`;
+  // pnpm reads the ref before `&path:`: `<url>#<ref>&path:<dir>`.
+  return `${base}#${ref}&${kept.join('&')}`;
 }
 
 function pickCompatible(versions, targetCore) {

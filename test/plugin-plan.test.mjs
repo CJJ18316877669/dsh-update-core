@@ -207,6 +207,56 @@ test('self-update: a file: item is offered as an update from its repository', ()
   assert.equal(plan.items[0].version, '0.3.24');
 });
 
+test('self-update: a Git install in a monorepo keeps its package directory', () => {
+  // pnpm reads `<url>#<ref>&path:<dir>`. Rebuilding the spec from its base and
+  // the new ref would drop `path:` and install the repository root — here that
+  // is the library, not the plugin.
+  const spec = 'git+https://github.com/CJJ18316877669/dsh-update-core.git'
+    + '#3849cf1082b8e49ca79b6e9cfec0c3a57a7e2e11&path:plugin';
+  const plan = createPluginPlan(
+    { 'dsh-update-core-plugin': spec },
+    new Map([['dsh-update-core-plugin', {
+      version: '0.3.24',
+      repository: { url: 'https://github.com/CJJ18316877669/dsh-update-core', directory: 'plugin' },
+      engines: { dsh: '>=0.2.0' },
+    }]]),
+    new Map(),
+    '0.2.2-rc.5',
+    new Set(['dsh-update-core-plugin']),
+    {
+      github: new Map([['dsh-update-core-plugin', {
+        versions: [{
+          version: '0.3.25',
+          ref: 'v0.3.25',
+          manifest: { name: 'dsh-update-core-plugin', engines: { dsh: '>=0.2.0' } },
+        }],
+      }]]),
+    },
+  );
+  const item = plan.items[0];
+  assert.equal(item.action, 'update');
+  assert.match(item.to, /#v0\.3\.25/);
+  assert.match(item.to, /&path:plugin/, 'the package directory must survive the ref change');
+  // The ref comes before the fragment parameters, as pnpm expects.
+  assert.ok(item.to.indexOf('#v0.3.25') < item.to.indexOf('&path:plugin'));
+});
+
+test('self-update: a Git spec without a package directory is pinned as before', () => {
+  const plan = createPluginPlan(
+    { 'dsh-g': 'git+https://github.com/o/r.git#abc123' },
+    new Map([['dsh-g', { version: '1.0.0', engines: { dsh: '>=0.2.0' } }]]),
+    new Map(),
+    '0.2.2-rc.5',
+    new Set(['dsh-g']),
+    {
+      github: new Map([['dsh-g', {
+        versions: [{ version: '1.1.0', ref: 'v1.1.0', manifest: { engines: { dsh: '>=0.2.0' } } }],
+      }]]),
+    },
+  );
+  assert.equal(plan.items[0].to, 'git+https://github.com/o/r.git#v1.1.0');
+});
+
 test('self-update: a file: item with no reachable repository stays non-registry', () => {
   const plan = createPluginPlan(
     { 'dsh-local': 'file:C:/Users/x/local' },

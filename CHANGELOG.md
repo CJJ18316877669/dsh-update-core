@@ -2,6 +2,32 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.20] - 2026-12-07
+
+### Fixed
+
+- The settings page no longer guesses its theme from `prefers-color-scheme`. The page is served as a full document in an `iframe`, so it could not see the host's `--dsw-alias-*` tokens or the `body[data-ds-dark-theme]` attribute: choosing the dark theme left the page white, and a skin-center skin was ignored entirely. The client module now resolves the active theme on the host document and posts the tokens into the frame, re-sending on `load` and on any `data-ds-dark-theme`, `style` or `class` change to `<body>`, so theme switches and skin overrides apply live. `prefers-color-scheme` remains only as the fallback for a frame that never receives the bridge.
+- Tokens cross the frame under their original `--dsw-*` names. An earlier revision renamed them into page-local variables, which split a surface from the label sitting on it and produced white-on-white in the dark theme.
+- The page's log block (`<pre>`) inverted in the dark theme; it now derives both its surface and its text from the page background, and its text/background contrast measures 20.1:1.
+- The disabled primary button used a light fill with a light label; it now dims by opacity instead of changing colour, so it stays legible in both themes.
+
+### Changed
+
+- `confirm()` is replaced with a native `<dialog>`: real Esc handling, a focus trap, an inert background, and `@starting-style` entrance/exit. Focus is returned to the triggering control explicitly, because the browser only restores it for genuine user activation.
+- Motion follows one reducing curve plus one accelerating exit at 65% of the entrance duration. Press feedback is `scale(0.97)` in 90 ms and animates no layout property.
+- The plugin and history tables render a skeleton that is pixel-identical in height to the loaded rows (measured delta `0px`, previously `165px`), so loading no longer shifts the page.
+- Progress uses a determinate bar when the run reports a percentage and an indeterminate sweep otherwise, instead of drawing a fixed 35% that is not a measurement.
+- Empty and error states name the cause and offer the next action instead of showing a bare "暂无数据" or "暂无记录".
+- `prefers-reduced-motion: reduce` now removes transform, scale and looping animation while keeping the opacity transitions, rather than collapsing durations to `0.01ms`.
+
+### Added
+
+- `scripts/preview-page.mjs` serves the real page template with a stubbed API (`?theme=dark|light|none`, `?state=default|empty|error|running|skeleton`) so layout, theming and motion can be reviewed without installing.
+
+### Tests
+
+- **189/189** pass. The page-contract test still parses the inline script and asserts the token placeholder.
+
 ## [0.3.19] - 2026-12-06
 
 ### Added

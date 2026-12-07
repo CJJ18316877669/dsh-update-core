@@ -2,6 +2,36 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.24] - 2026-12-07
+
+### Added
+
+- The plugin can update itself. `plugin/package.json` now declares its
+  `repository` (with `directory: "plugin"`), and the planner reads that field for
+  a `file:` or `link:` install, which otherwise has no release channel. Such an
+  install is resolved against the repository's release tags instead of always
+  being reported as `non-registry-source`.
+- `resolveGithubVersions()` accepts a subdirectory and reads
+  `<dir>/package.json` from each tag. In this monorepo the root manifest is the
+  library and declares no bundle, so reading the root never matched the package
+  name and the plugin looked like it had no releases at all.
+- README documents the three install entry points the "add plugin" dialog
+  accepts, and why a bare repository URL or a tag-based Git spec cannot
+  self-update.
+
+### Changed
+
+- `updateSourceOf()` is exported: it derives `{repo, directory}` from a Git spec
+  or, for a local install, from the manifest's `repository` field. A manifest
+  that names no repository still yields no source, so a truly local plugin is
+  never guessed at.
+
+### Tests
+
+- Added install-spec acceptance coverage and self-update resolution tests
+  (file:-to-repository, subdirectory identity, library-vs-plugin, unreachable
+  repository); **200/200** pass.
+
 ## [0.3.23] - 2026-12-07
 
 ### Added

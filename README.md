@@ -6,7 +6,7 @@
 > 状态：**Windows + nightly 早期预览（Beta）**<br>
 > 目标：一个按钮完成 Harness 版本更新，为可验证的插件选择兼容版本，并在失败时恢复核心与 profile；无法确认兼容性的插件保持当前版本。
 
-**当前状态：`dsh-update-core@0.3.23` 与 `dsh-update-core-plugin@0.3.23` 可运行、可测试、可复用，仅支持 Windows x64。** 196 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
+**当前状态：`dsh-update-core@0.3.24` 与 `dsh-update-core-plugin@0.3.24` 可运行、可测试、可复用，仅支持 Windows x64。** 200 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
 
 ### 当前公开预览边界
 
@@ -135,10 +135,40 @@ npm run plugin:install -- --home C:\Temp\dsh-e2e-home --profile test --cli 'C:\�
 
 ## 快速开始
 
+### 安装 Desktop 插件
+
+在 DSH 的「插件 → 添加插件」对话框里输入下面任一形式即可（三种都被 `parseInstallSpec` 接受）：
+
+| 形式 | 填写内容 |
+|---|---|
+| 发布包名 | `dsh-update-core-plugin`（需先发布到 registry） |
+| 本地目录 | `C:\Users\<你>\.dsh\updates\dsh-update-plugin\source\dsh-update-core-plugin-<版本>` |
+| 本地 tarball | `C:\Users\<你>\Downloads\dsh-update-core-plugin-<版本>.tgz` |
+
+从 GitHub 安装时，本仓库是 monorepo：根 `package.json` 是库 `dsh-update-core`，**不含 `dsh.bundle`，不能作为插件安装**。插件在 `plugin/` 子目录，必须连路径一起指定，且要钉到完整 40 位 commit——DSH 只把「完整 commit + `path:`」的 Git spec 视为可更新来源：
+
+```
+git+https://github.com/CJJ18316877669/dsh-update-core.git#<40位commit>&path:plugin
+```
+
+`https://github.com/CJJ18316877669/dsh-update-core` 这类裸仓库地址、或 `#v0.3.24&path:plugin` 这类标签形式虽然格式合法，但 `pinnedGitOrigin` 会拒绝，安装后**无法自我更新**。
+
+### 自我更新
+
+插件安装后能把**自己**纳入更新计划，前提是它知道自己的发布来源。`file:` / `link:` 安装没有发布渠道，因此从 0.3.24 起插件读取自身 manifest 的 `repository` 字段来定位 releases：
+
+- 已声明 `repository.url` 且带 `directory: "plugin"` 时，按该仓库的 release tag 解析可用版本；
+- 解析时读取 `plugin/package.json`（子目录）而非仓库根，否则会因包名不匹配而误判为「没有发布版本」；
+- 更新目标写入 `git+<repo>#<tag>` 形态；裸文件名和库包自身不会被误判为插件。
+
+对应地，`createPluginPlan` 会把带 `repository` 的 `file:` 依赖送去 GitHub 检查，而不是一律标为 `non-registry-source`。
+
+### 开发
+
 要求 Node.js ≥ 20；真实 dsh 当前 release 自身要求 Node.js ≥ 24.9.0，更新器会在下载前按目标包的 `engines.node` 拒绝不满足的宿主。
 
 ```bash
-npm test                         # 162 项，零依赖
+npm test                         # 200 项，零依赖
 npm run ui                       # live 原型，默认仅监听 127.0.0.1 的随机端口
 npm run smoke:registry           # 真实 registry + tarball SRI 冒烟
 node src/cli.mjs demo --scenario success --fast

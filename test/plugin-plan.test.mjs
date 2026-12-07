@@ -16,6 +16,7 @@ import {
   parseDesktopFeed,
   readDesktopVersion,
   resolvePluginVersions,
+  updateSourceOf,
 } from '../plugin/lib/plan.mjs';
 import { listHistory, readIgnored, setIgnored } from '../plugin/lib/store.mjs';
 
@@ -147,6 +148,75 @@ test('plugin plan: workspace peers retain source compatibility semantics', () =>
   }, '0.2.2-rc.1');
   assert.equal(state.status, 'ok');
   assert.equal(state.range, 'workspace:^');
+});
+
+test('self-update: a file: install resolves its updates from the declared repository', () => {
+  // A checkout install records no release channel, so the manifest's repository
+  // is the only thing that can point at the releases. This is what lets a
+  // plugin installed from a local directory update itself.
+  const manifest = {
+    name: 'dsh-update-core-plugin',
+    version: '0.3.23',
+    repository: {
+      type: 'git',
+      url: 'git+https://github.com/CJJ18316877669/dsh-update-core.git',
+      directory: 'plugin',
+    },
+  };
+  const source = updateSourceOf(manifest, 'file:C:/Users/x/source/dsh-update-core-plugin-0.3.23');
+  assert.equal(source.repo, 'cjj18316877669/dsh-update-core');
+  assert.equal(source.directory, 'plugin');
+
+  // A Git spec names the repository directly and needs no manifest.
+  assert.equal(updateSourceOf(null, 'git+https://github.com/o/r.git').repo, 'o/r');
+  assert.equal(updateSourceOf({ repository: 'https://github.com/o/r' }, 'file:C:/x').repo, 'o/r');
+
+  // Nothing to go on: report no source rather than guessing.
+  assert.equal(updateSourceOf({ name: 'p' }, 'file:C:/x'), null);
+  assert.equal(updateSourceOf(null, 'file:C:/x'), null);
+});
+
+test('self-update: the subdirectory is part of the identity, not just the repo', () => {
+  // The repository root is the library and declares no bundle; the plugin lives
+  // under plugin/. Reading the root manifest would never match the package name.
+  const root = { name: 'dsh-update-core', version: '0.3.23' };
+  const nested = {
+    name: 'dsh-update-core-plugin',
+    version: '0.3.23',
+    repository: { url: 'https://github.com/CJJ18316877669/dsh-update-core', directory: 'plugin' },
+  };
+  assert.equal(updateSourceOf(root, 'file:C:/x'), null, 'the library must not offer itself as a plugin update');
+  assert.equal(updateSourceOf(nested, 'file:C:/x').directory, 'plugin');
+});
+
+test('self-update: a file: item is offered as an update from its repository', () => {
+  const plan = createPluginPlan(
+    { 'dsh-self': 'file:C:/Users/x/source/dsh-update-core-plugin-0.3.23' },
+    new Map([['dsh-self', { version: '0.3.23', engines: { dsh: '>=0.2.0' } }]]),
+    new Map(),
+    '0.2.2-rc.5',
+    new Set(['dsh-self']),
+    {
+      github: new Map([['dsh-self', {
+        versions: [{ version: '0.3.24', ref: 'v0.3.24', manifest: { engines: { dsh: '>=0.2.0' } } }],
+      }]]),
+    },
+  );
+  assert.equal(plan.items[0].action, 'update');
+  assert.equal(plan.items[0].source, 'github');
+  assert.equal(plan.items[0].version, '0.3.24');
+});
+
+test('self-update: a file: item with no reachable repository stays non-registry', () => {
+  const plan = createPluginPlan(
+    { 'dsh-local': 'file:C:/Users/x/local' },
+    new Map([['dsh-local', { version: '1.0.0' }]]),
+    new Map(),
+    '0.2.2-rc.5',
+    new Set(['dsh-local']),
+  );
+  assert.equal(plan.items[0].action, 'keep');
+  assert.equal(plan.items[0].reason, 'non-registry-source');
 });
 
 test('plugin plan: the host-visible contract is reported and never widened by author fields', () => {

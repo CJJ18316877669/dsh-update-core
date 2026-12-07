@@ -303,6 +303,58 @@ function isPluginDependency(name, bundles) {
   return /^(?:@[^/]+\/)?dsh-/.test(name);
 }
 
+/**
+ * Read a package manifest from a repository tag, allowing the package to live
+ * in a subdirectory.
+ *
+ * A monorepo publishes its plugin under `plugin/`, so the repository root
+ * manifest belongs to the library and declares no bundle. Without this the
+ * self-update check would read the root manifest, see a different name and
+ * conclude the plugin has no releases at all.
+ *
+ * @param {string} repo `owner/name`.
+ * @param {string} ref Tag, branch or commit.
+ * @param {string} [directory] Subdirectory holding the package, posix separators.
+ * @returns {Promise<Record<string, any>|null>} The manifest, or null.
+ */
+async function readRepoManifest(repo, ref, directory = '') {
+  const sub = String(directory || '').replace(/^\/+|\/+$/g, '');
+  const path = sub === '' ? 'package.json' : `${sub}/package.json`;
+  const response = await fetch(
+    `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(ref)}/${path}`,
+    { signal: AbortSignal.timeout(15000), headers: { 'user-agent': PLUGIN_USER_AGENT } },
+  );
+  if (!response.ok) return null;
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Where an installed package's updates should be looked up.
+ *
+ * A Git or GitHub spec names its repository directly. A `file:` install has no
+ * release channel of its own, so it falls back to the manifest's `repository`
+ * field: the plugin was installed from a checkout of the same repository, and
+ * that is exactly where its releases live.
+ *
+ * @param {Record<string, any>|null} manifest Installed package manifest.
+ * @param {string} spec The dependency spec recorded in the profile.
+ * @returns {{repo: string, directory: string}|null}
+ */
+export function updateSourceOf(manifest, spec) {
+  const declared = typeof spec === 'string' ? spec : '';
+  const direct = githubRepoFromSpec(declared) || repositoryOf(manifest);
+  if (!direct) return null;
+  const directory = typeof manifest?.repository === 'object'
+    && typeof manifest.repository.directory === 'string'
+    ? manifest.repository.directory
+    : '';
+  return { repo: direct, directory };
+}
+
 function installedCompatibility(manifest, targetCore) {
   if (!manifest) return 'unknown';
   return compat(manifest, targetCore).status;
@@ -355,6 +407,9 @@ export function createPluginPlan(dependencies, installedManifests, available, ta
         continue;
       }
       const specRepo = githubRepoFromSpec(spec);
+      // A `file:` install records no repository, so only compare when the spec
+      // actually names one; the manifest's repository is what selected this
+      // source in the first place.
       if (installedRepo && specRepo && installedRepo !== specRepo) {
         items.push({ name, action: 'keep', from, to: null, reason: 'repository-mismatch' });
         continue;
@@ -518,10 +573,10 @@ async function writeGithubCache(file, data) {
   } catch { /* cache is best-effort */ }
 }
 
-export async function resolveGithubVersions(repo, expectedName, token, cacheFile) {
+export async function resolveGithubVersions(repo, expectedName, token, cacheFile, directory = '') {
   if (!repo) return { versions: [] };
   token ||= process.env.DSH_GITHUB_TOKEN || process.env.GITHUB_TOKEN;
-  const cacheKey = `${repo}#${expectedName}`;
+  const cacheKey = `${repo}#${expectedName}#${directory || ''}`;
   const disk = await readGithubCache(cacheFile);
   const stored = disk.repos[cacheKey] || disk.repos[repo];
   const cached = githubCache.get(cacheKey) || githubCache.get(repo);
@@ -601,12 +656,9 @@ export async function resolveGithubVersions(repo, expectedName, token, cacheFile
   for (const entry of refs.slice(0, 12)) {
     rawAttempts += 1;
     try {
-      const raw = await fetch(`https://raw.githubusercontent.com/${repo}/${encodeURIComponent(entry.ref)}/package.json`, {
-        signal: AbortSignal.timeout(15000), headers: { 'user-agent': PLUGIN_USER_AGENT },
-      });
+      const manifest = await readRepoManifest(repo, entry.ref, directory);
       rawResponded += 1;
-      if (!raw.ok) continue;
-      const manifest = await raw.json();
+      if (!manifest) continue;
       if (manifest.name !== expectedName || manifest.version !== entry.version) continue;
       versions.push({ version: entry.version, ref: entry.ref, repository: repo, manifest });
     } catch (error) {
@@ -644,15 +696,22 @@ export async function buildPlan({ profileDir, targetCore, registry, ignored = ne
     && typeof dependencies[name] === 'string');
   const pluginNames = plugins.filter((name) => !/^(?:file:|link:|git|github:|https?:|workspace:)/.test(dependencies[name]));
   const externalNames = plugins.filter((name) => /^(?:git|github:|https?:)/.test(dependencies[name]));
+  // A `file:` install has no release channel of its own, but when the package
+  // names its repository it can still be updated from that repository's tags.
+  // This is what lets a plugin installed from a checkout update itself.
+  const fileNames = plugins.filter((name) => /^file:/.test(dependencies[name])
+    && Boolean(repositoryOf(manifests.get(name) || null)));
   const sourceErrors = new Map();
   const available = await resolvePluginVersions(pluginNames, effectiveRegistry, sourceErrors);
   const github = new Map();
   const effectiveCache = cacheFile || join(dirname(dirname(profileDir)), 'updates', 'dsh-update-plugin', 'github-cache.json');
-  await Promise.all(externalNames.map(async (name) => {
-    const repo = repositoryOf(manifests.get(name)) || githubRepoFromSpec(dependencies[name]);
-    if (!repo) return;
+  await Promise.all([...externalNames, ...fileNames].map(async (name) => {
+    const source = updateSourceOf(manifests.get(name) || null, dependencies[name]);
+    if (!source) return;
     try {
-      github.set(name, await resolveGithubVersions(repo, name, githubToken, effectiveCache));
+      github.set(name, await resolveGithubVersions(
+        source.repo, name, githubToken, effectiveCache, source.directory,
+      ));
     } catch (error) {
       github.set(name, { versions: [] });
       sourceErrors.set(name, error instanceof Error ? error.message : String(error));

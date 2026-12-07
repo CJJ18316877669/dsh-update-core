@@ -39,7 +39,11 @@ import {
   watchUpdateProgress,
 } from './hot-update.mjs';
 import { runPluginUpdate } from './plugin-update.mjs';
-import { pruneUpdateArtifacts } from './retention.mjs';
+import {
+  DEFAULT_ROLLBACK_TTL_DAYS,
+  pruneUpdateArtifacts,
+  rollbackPointIsExpired,
+} from './retention.mjs';
 import { PLUGIN_VERSION, PLUGIN_USER_AGENT } from './version.mjs';
 
 export const name = 'dsh-update-core-plugin';
@@ -316,16 +320,25 @@ function safePackageName(value) {
 }
 
 function rollbackCapabilities(coreState) {
+  const expired = rollbackPointIsExpired(coreState, { ttlDays: coreState?.rollbackTtlDays });
+  // An expired point was released from the recycle bin: its files are gone, so
+  // it must not be offered as a way back even if another run rewrote the paths.
+  const core = !expired.expired && Boolean(
+    coreState?.rollbackInstaller
+    && parse(coreState?.currentBefore)
+    && existsSync(coreState.rollbackInstaller),
+  );
   return {
-    core: Boolean(
-      coreState?.rollbackInstaller
-      && parse(coreState?.currentBefore)
-      && existsSync(coreState.rollbackInstaller),
-    ),
+    core,
     profile: Boolean(
       (coreState?.rollbackPackage && existsSync(coreState.rollbackPackage))
       || (coreState?.profileBackup && existsSync(join(coreState.profileBackup, 'package.json'))),
     ),
+    coreExpired: expired.expired === true,
+    coreExpiredReason: expired.reason || null,
+    coreAgeDays: Number.isFinite(expired.ageDays) ? expired.ageDays : null,
+    coreRemainingDays: Number.isFinite(expired.remainingDays) ? expired.remainingDays : null,
+    coreTtlDays: coreState?.rollbackTtlDays ?? null,
   };
 }
 
@@ -736,6 +749,16 @@ export function mountRoutes(webServer, config = {}) {
             profileBackup: backupDir,
             lastRun: stamp,
             coreUpdated: installCore,
+            // The age of the rollback point is the signal that decides when it
+            // may be released, so it needs its own timestamp: `updatedAt` is
+            // rewritten by every later run and would reset the clock. A run
+            // that did not replace the core inherits the previous instant, and
+            // an older record without one is stamped now so it ages from here
+            // rather than being released immediately.
+            rollbackCreatedAt: installCore
+              ? new Date().toISOString()
+              : (previousCoreState?.rollbackCreatedAt
+                || new Date().toISOString()),
           });
           await writeJson(planPath, plan);
           await writeResult({ state: 'starting', message: '安装包已就绪，正在关闭 Desktop 并启动更新…' });
@@ -1062,13 +1085,41 @@ export async function apply(ctx, config = {}) {
     void writeHeartbeat(paths, { ...heartbeat, state: 'settled' }).catch(() => {});
   }, 10_000);
   settleTimer.unref?.();
+  // The recycle bin runs after the settle window, not before it: releasing a
+  // rollback point requires the `settled` heartbeat as proof of stability, and
+  // a cleanup timer that fires first could never see it.
+  const cleanupDelayMs = 15_000;
   const cleanupTimer = setTimeout(() => {
     void (async () => {
       try {
-        const coreState = await readCoreState(paths);
+        const stored = await readCoreState(paths);
+        const heartbeatNow = await readHeartbeat(paths).catch(() => null);
+        // Releasing a rollback point is only allowed once this very process is
+        // settled and running: that is the evidence the updated app is stable.
+        const appHealthy = heartbeatNow?.state === 'settled'
+          && heartbeatNow?.pid === process.pid
+          && heartbeatNow?.version === PLUGIN_VERSION;
+        const ttlDays = Number.isFinite(Number(config.rollbackTtlDays))
+          ? Number(config.rollbackTtlDays)
+          : DEFAULT_ROLLBACK_TTL_DAYS;
+
+        // Records written before the recycle bin existed carry no creation
+        // time. Stamping them now starts their clock here instead of releasing
+        // a rollback point the moment this feature first runs.
+        let coreState = stored;
+        if (coreState && !coreState.rollbackCreatedAt && coreState.rollbackInstaller) {
+          coreState = { ...coreState, rollbackCreatedAt: new Date().toISOString(), rollbackTtlDays: ttlDays };
+          await writeCoreState(paths, coreState).catch(() => {});
+        }
+
         const report = await pruneUpdateArtifacts(paths.updatesDir, {
           coreState,
-          dryRun: config.pruneOldArtifacts !== true,
+          appHealthy,
+          rollbackTtlDays: ttlDays,
+          // The recycle bin is on by default: a matured, healthy rollback point
+          // is released on its own. `pruneOldArtifacts: false` turns every
+          // deletion off again for users who want to inspect first.
+          dryRun: config.pruneOldArtifacts === false,
         });
         await writeJson(join(paths.updatesDir, 'cleanup-report.json'), {
           ...report,
@@ -1078,7 +1129,7 @@ export async function apply(ctx, config = {}) {
         // Cleanup is best-effort and must never block plugin startup.
       }
     })();
-  }, 5_000);
+  }, cleanupDelayMs);
   cleanupTimer.unref?.();
   ctx.inject(['webServer'], (host) => {
     host.effect(() => {

@@ -2,6 +2,40 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.23] - 2026-12-07
+
+### Added
+
+- The core rollback point now lives in a recycle bin. A point older than
+  `rollbackTtlDays` (default 3) whose application is confirmed stable is released
+  automatically: its `rollback-installer.exe` (~280 MB) and `profile-backup` are
+  deleted, while `result.json`, `plan.json` and the logs stay so the update
+  history is unaffected. Set `rollbackTtlDays: 0` to keep points forever.
+- Releasing requires **both** an expired point and a `settled` heartbeat from the
+  running process. "The update finished" is not evidence of stability, so a point
+  whose app has not proven itself is never deleted.
+- The settings page shows how long the point remains available
+  ("N 天后自动清空回收站").
+
+### Fixed
+
+- The rollback point had no creation timestamp: only `updatedAt`, which every
+  later run rewrites, so an age-based rule could never fire. `rollbackCreatedAt`
+  is now recorded when a core is replaced and carried over by runs that do not.
+  Records written before this release are stamped once, so the feature starts
+  counting from its first run instead of releasing a point immediately.
+- The cleanup timer fired at 5 s while the `settled` heartbeat is written at
+  10 s, so the health evidence the recycle bin depends on could never be seen.
+  Cleanup now runs at 15 s; a regression test pins the ordering.
+- Cleanup was dry-run unless `pruneOldArtifacts` was explicitly `true`, which made
+  the documented behaviour the opposite of the default. It now prunes by default
+  and only reports when set to `false`.
+
+### Tests
+
+- Added recycle-bin expiry, boundary, disabled-TTL, legacy-record and timer-order
+  coverage; **196/196** pass.
+
 ## [0.3.22] - 2026-12-07
 
 ### Fixed

@@ -6,7 +6,7 @@
 > 状态：**Windows + nightly 早期预览（Beta）**<br>
 > 目标：一个按钮完成 Harness 版本更新，为可验证的插件选择兼容版本，并在失败时恢复核心与 profile；无法确认兼容性的插件保持当前版本。
 
-**当前状态：`dsh-update-core@0.3.22` 与 `dsh-update-core-plugin@0.3.22` 可运行、可测试、可复用，仅支持 Windows x64。** 191 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
+**当前状态：`dsh-update-core@0.3.23` 与 `dsh-update-core-plugin@0.3.23` 可运行、可测试、可复用，仅支持 Windows x64。** 196 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
 
 ### 当前公开预览边界
 
@@ -77,7 +77,7 @@ Desktop 的定位不依赖固定安装目录：优先使用运行中的进程路
 
 `core-state.json` 只在真正替换核心的 run 中写入；纯插件或纯 profile 的 run 会保留此前的 `currentBefore` 与 `rollbackInstaller`，避免一次插件更新摧毁上一次核心更新留下的回滚点。
 
-点击“一键更新并重启”后，更新请求会立即返回，设置页内置的进度条实时显示安装包下载百分比、已下载大小和阶段（下载核心安装包 / 下载回滚安装包 / 关闭 Desktop / 安装核心 / 更新插件 / 启动验证），不再依赖外部窗口。Desktop 重启后，`active-run.json` 与带 PID 存活检测的 `update.lock` 会把尚未结束的运行恢复到设置页。插件启动 detached supervisor，由它管理 helper；helper 异常退出而没有写入终态时，supervisor 会依据持久化的核心/profile 变更标记自动执行一次恢复。核心更新前还会预先下载当前版本的官方安装包，并在本次 run 目录内备份 `package.json`、锁文件、`cordis.patch.yml`、`cordis.yml`、`compatibility.json` 等 profile 配置。恢复优先使用 pnpm 离线存储，每次 run 的回滚点相互隔离；插件启动后会生成旧安装包清理报告，显式开启 `pruneOldArtifacts` 后才执行清理。
+点击“一键更新并重启”后，更新请求会立即返回，设置页内置的进度条实时显示安装包下载百分比、已下载大小和阶段（下载核心安装包 / 下载回滚安装包 / 关闭 Desktop / 安装核心 / 更新插件 / 启动验证），不再依赖外部窗口。Desktop 重启后，`active-run.json` 与带 PID 存活检测的 `update.lock` 会把尚未结束的运行恢复到设置页。插件启动 detached supervisor，由它管理 helper；helper 异常退出而没有写入终态时，supervisor 会依据持久化的核心/profile 变更标记自动执行一次恢复。核心更新前还会预先下载当前版本的官方安装包，并在本次 run 目录内备份 `package.json`、锁文件、`cordis.patch.yml`、`cordis.yml`、`compatibility.json` 等 profile 配置。恢复优先使用 pnpm 离线存储，每次 run 的回滚点相互隔离；插件启动后会把可清理的旧安装包写入报告，并按回收站策略释放已过期的核心回滚点。
 
 启动健康检查要求与本次 run 绑定、且在 10 秒稳定窗口后写入的 `settled` 心跳，同时检查精确核心版本、profile 依赖完整性，并扫描 Desktop 启动日志中的插件激活失败。DSH 目前没有稳定的“全部插件运行时状态”接口；如果宿主不输出警告，该检查仍不能替代宿主的全插件状态报告。
 
@@ -92,7 +92,8 @@ Desktop 的定位不依赖固定安装目录：优先使用运行中的进程路
   config:
     autoCheckHours: 6       # 0 关闭定时检查
     autoApply: false         # true 时检查到更新会自动关闭并更新，默认关闭
-    pruneOldArtifacts: false # true 才真正删除历史安装包；默认只生成 cleanup-report.json
+    pruneOldArtifacts: true  # 回收站开关；false 只生成 cleanup-report.json 不删除
+    rollbackTtlDays: 3       # 核心回滚点的保留天数，稳定运行满期后自动清空
     feedUrl: ''              # 可选；默认按核心版本选择 nightly/stable feed
     githubToken: ''          # 也可用 DSH_GITHUB_TOKEN / GITHUB_TOKEN 环境变量
 ```
@@ -119,7 +120,16 @@ npm run plugin:install -- --home C:\Temp\dsh-e2e-home --profile test --cli 'C:\�
 ~/.dsh/updates/dsh-update-plugin/<run>/
 ```
 
-插件启动后会计算可清理的历史安装包、共享 rollback 安装包和旧 profile 备份，并把清单写入 `cleanup-report.json`。默认 `pruneOldArtifacts: false`，只报告不删除；确认清单后把配置改为 `true` 才会真正清理。当前核心回滚点、结果、计划和 helper 日志始终保留，历史目录超过保留数量后整体回收。
+插件启动后会计算可清理的历史安装包、共享 rollback 安装包和旧 profile 备份，并把清单写入 `cleanup-report.json`。默认 `pruneOldArtifacts: true`，即按回收站策略自动清理；设为 `false` 则只报告不删除。当前核心回滚点、结果、计划和 helper 日志始终保留，历史目录超过保留数量后整体回收。
+
+**核心回滚点回收站（0.3.23 起）。** 回滚点保留的是上一个核心版本的安装包，实测约 280 MB，长期保留的代价高于它覆盖的风险。因此回滚点按 `rollbackTtlDays`（默认 3 天）进入回收站：
+
+- **只有同时满足两个条件才会释放**：创建时间超过 TTL，**且**当前进程已写出 `settled` 心跳（证明更新后的应用稳定运行）。缺少任一条都继续保留——「更新流程走完了」本身不足以证明稳定。
+- 创建时间记录在独立的 `rollbackCreatedAt` 字段，因为 `updatedAt` 会被后续每次运行覆盖，用它计时会让 TTL 永远不生效。
+- 释放时删除该回滚点的 `rollback-installer.exe` 与 `profile-backup`，**保留 run 目录里的 `result.json` / `plan.json` / `helper.log`**，所以设置页的更新历史不受影响。
+- 释放后该回滚点不再计入可回滚能力，`回滚上一版本` 按钮会相应变灰；设置页会在可用时显示「N 天后自动清空回收站」。
+- 升级前就存在、没有 `rollbackCreatedAt` 的旧记录，会在首次运行时打上时间戳并从那时起计时，避免功能上线瞬间就把回滚点清掉。
+- 把 `rollbackTtlDays` 设为 `0` 或负数即关闭回收站，回滚点永久保留。
 
 要求 Windows x64。Desktop 可安装在自定义目录；也可通过 `DSH_DESKTOP_EXE` 显式指定。更新期间会关闭当前 Desktop，未保存的会话可能中断；安装器需要 UAC 时会弹出系统确认。
 

@@ -555,6 +555,24 @@
       '</tr>').join('');
   }
 
+  /**
+   * How long the core rollback point stays available.
+   *
+   * The point is kept in a recycle bin: it is released automatically once it is
+   * older than the configured window and the app has stayed healthy. Telling the
+   * user when that happens is the whole point of a recycle bin, so the deadline
+   * is never silent.
+   */
+  function rollbackExpiry(rollback) {
+    if (!rollback || rollback.core !== true) return '';
+    const days = rollback.coreRemainingDays;
+    if (typeof days === 'number' && Number.isFinite(days) && days > 0) {
+      return '（' + (days >= 1 ? Math.ceil(days) + ' 天后' : '不到 1 天内') + '自动清空回收站）';
+    }
+    const ttl = rollback.coreTtlDays;
+    return typeof ttl === 'number' && ttl > 0 ? '（稳定运行满 ' + ttl + ' 天后自动清空）' : '';
+  }
+
   function renderHistory(history) {
     if (!Array.isArray(history) || history.length === 0) {
       $('history').innerHTML = '<tr><td colspan="5">' +
@@ -681,7 +699,7 @@
       : (hasProfileRollback ? '当前没有核心回滚包，只能恢复插件 profile' : '没有可用回滚点');
 
     const rollbackText = hasCoreRollback
-      ? '可回滚核心 ' + (data.coreState.currentBefore || '')
+      ? '可回滚核心 ' + (data.coreState.currentBefore || '') + rollbackExpiry(data.rollback)
       : (hasProfileRollback ? '仅可回滚插件 profile' : '无可用回滚点');
     $('meta').textContent = '上次检查 ' + (data.checkedAt ? new Date(data.checkedAt).toLocaleString() : '—') +
       ' · 自动检查每 ' + (data.autoCheckHours || 0) + ' 小时' +

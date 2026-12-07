@@ -6,7 +6,7 @@
 > 状态：**Windows + nightly 早期预览（Beta）**<br>
 > 目标：一个按钮完成 Harness 版本更新，为可验证的插件选择兼容版本，并在失败时恢复核心与 profile；无法确认兼容性的插件保持当前版本。
 
-**当前状态：`dsh-update-core@0.3.25` 与 `dsh-update-core-plugin@0.3.25` 可运行、可测试、可复用，仅支持 Windows x64。** 202 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
+**当前状态：`dsh-update-core@0.3.26` 与 `dsh-update-core-plugin@0.3.26` 可运行、可测试、可复用，仅支持 Windows x64。** 204 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
 
 ### 当前公开预览边界
 
@@ -145,13 +145,17 @@ npm run plugin:install -- --home C:\Temp\dsh-e2e-home --profile test --cli 'C:\�
 | 本地目录 | `C:\Users\<你>\.dsh\updates\dsh-update-plugin\source\dsh-update-core-plugin-<版本>` |
 | 本地 tarball | `C:\Users\<你>\Downloads\dsh-update-core-plugin-<版本>.tgz` |
 
-从 GitHub 安装时，本仓库是 monorepo：根 `package.json` 是库 `dsh-update-core`，**不含 `dsh.bundle`，不能作为插件安装**。插件在 `plugin/` 子目录，必须连路径一起指定，且要钉到完整 40 位 commit——DSH 只把「完整 commit + `path:`」的 Git spec 视为可更新来源：
+从 GitHub 安装时有一个当前无法绕过的限制。本仓库是 monorepo：根 `package.json` 是库 `dsh-update-core`，**不含 `dsh.bundle`，不能作为插件安装**；插件在 `plugin/` 子目录。
 
-```
-git+https://github.com/CJJ18316877669/dsh-update-core.git#<40位commit>&path:plugin
-```
+DSH 能**识别** `git+<url>#<40位commit>&path:plugin` 这种写法（`pinnedGitOrigin` 解析出 `#plugin` 目录），但 **pnpm 不识别 `&path:`**：实测 `dsh plugin add` 该 spec 后，pnpm 安装的是仓库根，profile 里会多出 `dsh-update-core`（库）作为依赖，并输出 `declares no dsh.bundle — installed as a plain dependency, not a profile layer`。
 
-`https://github.com/CJJ18316877669/dsh-update-core` 这类裸仓库地址、或 `#v0.3.24&path:plugin` 这类标签形式虽然格式合法，但 `pinnedGitOrigin` 会拒绝，安装后**无法自我更新**。
+因此**当前不推荐用 Git 来源安装本插件**。可用的安装入口只有三种：
+
+- 本地目录（绝对路径）
+- 本地 tarball（`.tgz`，"添加插件"对话框接受绝对路径）
+- registry 包名（需先发布）
+
+用 Git 来源安装后插件不会被加载，且需要手动清理误装的库依赖。
 
 ### 自我更新
 

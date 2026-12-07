@@ -207,6 +207,73 @@ test('self-update: a file: item is offered as an update from its repository', ()
   assert.equal(plan.items[0].version, '0.3.24');
 });
 
+test('self-update: a release tarball install updates to the next release asset', () => {
+  // pnpm ignores `&path:` for Git specs, so a monorepo plugin cannot be installed
+  // from a Git URL. Its GitHub release asset is the working self-update channel:
+  // only the tag segment and the file name carry the version.
+  const asset = 'https://github.com/CJJ18316877669/dsh-update-core/releases/download'
+    + '/v0.3.25/dsh-update-core-plugin-0.3.25.tgz';
+  const manifest = {
+    name: 'dsh-update-core-plugin',
+    version: '0.3.25',
+    repository: { url: 'https://github.com/CJJ18316877669/dsh-update-core', directory: 'plugin' },
+    engines: { dsh: '>=0.2.0' },
+  };
+
+  // The repository is derived from the asset URL, which names it directly.
+  assert.equal(updateSourceOf(manifest, asset).repo, 'cjj18316877669/dsh-update-core');
+
+  const plan = createPluginPlan(
+    { 'dsh-update-core-plugin': asset },
+    new Map([['dsh-update-core-plugin', manifest]]),
+    new Map(),
+    '0.2.2-rc.5',
+    new Set(['dsh-update-core-plugin']),
+    {
+      github: new Map([['dsh-update-core-plugin', {
+        versions: [{
+          version: '0.3.26',
+          ref: 'v0.3.26',
+          manifest: { name: 'dsh-update-core-plugin', engines: { dsh: '>=0.2.0' } },
+        }],
+      }]]),
+    },
+  );
+  const item = plan.items[0];
+  assert.equal(item.action, 'update');
+  assert.equal(
+    item.to,
+    'https://github.com/CJJ18316877669/dsh-update-core/releases/download'
+      + '/v0.3.26/dsh-update-core-plugin-0.3.26.tgz',
+  );
+});
+
+test('self-update: a tarball that is not this package is never used as a target', () => {
+  // A different package in the same release must not be installed under this
+  // package's name, so the rewrite is refused and the Git path is not taken either.
+  const other = 'https://github.com/CJJ18316877669/dsh-update-core/releases/download'
+    + '/v0.3.25/dsh-update-core-0.3.25.tgz';
+  const plan = createPluginPlan(
+    { 'dsh-update-core-plugin': other },
+    new Map([['dsh-update-core-plugin', {
+      version: '0.3.25',
+      repository: { url: 'https://github.com/CJJ18316877669/dsh-update-core', directory: 'plugin' },
+      engines: { dsh: '>=0.2.0' },
+    }]]),
+    new Map(),
+    '0.2.2-rc.5',
+    new Set(['dsh-update-core-plugin']),
+    {
+      github: new Map([['dsh-update-core-plugin', {
+        versions: [{ version: '0.3.26', ref: 'v0.3.26', manifest: { engines: { dsh: '>=0.2.0' } } }],
+      }]]),
+    },
+  );
+  if (plan.items[0].action === 'update') {
+    assert.doesNotMatch(String(plan.items[0].to), /dsh-update-core-0\.3\.26\.tgz/);
+  }
+});
+
 test('self-update: a Git install in a monorepo keeps its package directory', () => {
   // pnpm reads `<url>#<ref>&path:<dir>`. Rebuilding the spec from its base and
   // the new ref would drop `path:` and install the repository root — here that

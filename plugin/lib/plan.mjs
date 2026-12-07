@@ -182,6 +182,41 @@ export function githubRepoFromSpec(spec) {
 }
 
 /**
+ * Rewrite a GitHub release tarball URL for a new version, or return null.
+ *
+ * Only `…/releases/download/<tag>/<name>-<version>.tgz` shapes are recognised.
+ * A tarball install records no repository, so the release asset itself is the
+ * update channel; changing both the tag segment and the file name keeps the
+ * download resolvable. Anything else is left to the Git path.
+ *
+ * @param {string} spec The recorded dependency spec.
+ * @param {string} packageName The package the asset belongs to.
+ * @param {string} ref Release tag, e.g. `v0.3.26`.
+ * @param {string} version Version the asset should carry, e.g. `0.3.26`.
+ * @returns {string|null} The new URL, or null when the spec is not a release asset.
+ */
+function releaseAssetFor(spec, packageName, ref, version) {
+  if (typeof spec !== 'string') return null;
+  let url;
+  try {
+    url = new URL(spec);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  // /<owner>/<repo>/releases/download/<tag>/<file>
+  const match = /^\/([^/]+)\/([^/]+)\/releases\/download\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+  if (!match) return null;
+  const [, owner, repo, , file] = match;
+  // The asset must name the same package, or the update would install something
+  // else under this package's name.
+  if (!file.startsWith(`${packageName}-`)) return null;
+  if (!/\.(?:tgz|tar\.gz)$/i.test(file)) return null;
+  const extension = /\.(tgz|tar\.gz)$/i.exec(file)[0];
+  return `${url.origin}/${owner}/${repo}/releases/download/${ref}/${packageName}-${version}${extension}`;
+}
+
+/**
  * Replace the ref of a Git spec while keeping its other fragment parameters.
  *
  * A monorepo pins both a ref and the package directory:
@@ -369,7 +404,12 @@ async function readRepoManifest(repo, ref, directory = '') {
  */
 export function updateSourceOf(manifest, spec) {
   const declared = typeof spec === 'string' ? spec : '';
-  const direct = githubRepoFromSpec(declared) || repositoryOf(manifest);
+  // A release asset URL names its repository, which is more reliable than the
+  // manifest when the package was installed from a tarball.
+  const asset = /^https?:\/\/[^/]+\/([^/]+)\/([^/]+)\/releases\/download\//.exec(declared);
+  const direct = (asset ? `${asset[1]}/${asset[2]}`.toLowerCase() : null)
+    || githubRepoFromSpec(declared)
+    || repositoryOf(manifest);
   if (!direct) return null;
   const directory = typeof manifest?.repository === 'object'
     && typeof manifest.repository.directory === 'string'
@@ -459,11 +499,17 @@ export function createPluginPlan(dependencies, installedManifests, available, ta
         continue;
       }
       if (isVersionUpgrade(best, currentVersion)) {
+        // A release tarball keeps its shape across versions: only the tag and
+        // the file name carry the version. Rewriting those two is what lets an
+        // install taken from a GitHub release asset update itself, which a
+        // monorepo cannot offer through a Git spec (pnpm ignores `&path:`).
+        const target = releaseAssetFor(spec, name, best.ref || `v${best.version}`, best.version)
+          || withGitRef(spec, best.ref || best.version);
         items.push({
           name,
           action: 'update',
           from: currentVersion,
-          to: withGitRef(spec, best.ref || best.version),
+          to: target,
           version: best.version,
           source: 'github',
           reason: 'compatible-newer-version',
@@ -724,11 +770,16 @@ export async function buildPlan({ profileDir, targetCore, registry, ignored = ne
   // This is what lets a plugin installed from a checkout update itself.
   const fileNames = plugins.filter((name) => /^file:/.test(dependencies[name])
     && Boolean(repositoryOf(manifests.get(name) || null)));
+  // A GitHub release asset records no repository either, but its own URL names
+  // the owner, the repository and the tag, so the same tag listing applies.
+  const tarballNames = plugins.filter((name) => /^https?:/.test(dependencies[name])
+    && Boolean(repositoryOf(manifests.get(name) || null))
+    && /\/releases\/download\//.test(dependencies[name]));
   const sourceErrors = new Map();
   const available = await resolvePluginVersions(pluginNames, effectiveRegistry, sourceErrors);
   const github = new Map();
   const effectiveCache = cacheFile || join(dirname(dirname(profileDir)), 'updates', 'dsh-update-plugin', 'github-cache.json');
-  await Promise.all([...externalNames, ...fileNames].map(async (name) => {
+  await Promise.all([...externalNames, ...fileNames, ...tarballNames].map(async (name) => {
     const source = updateSourceOf(manifests.get(name) || null, dependencies[name]);
     if (!source) return;
     try {

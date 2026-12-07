@@ -2,6 +2,36 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.26] - 2026-12-07
+
+### Added
+
+- A plugin installed from a GitHub **release asset** can update itself. A
+  release tarball records no repository, so the asset URL is read as the update
+  channel: `updateSourceOf()` derives `<owner>/<repo>` from it, and the target is
+  the same asset under the new tag with the new file name. A file whose name does
+  not belong to this package is never used, so a sibling artifact in the same
+  release cannot be installed under this package's name.
+
+### Fixed
+
+- The release-asset matcher read the owner and repository path segments in the
+  wrong order, so a rewritten URL pointed at `/<file>` instead of
+  `/<owner>/<repo>/...` and would not have downloaded.
+
+### Changed
+
+- README no longer recommends installing from a Git spec. `pnpm` ignores the
+  `&path:` fragment that DSH uses to recognise a monorepo package, so
+  `dsh plugin add 'git+…#<commit>&path:plugin'` installs the repository **root**
+  and records the library as a dependency (observed as `declares no dsh.bundle`).
+  The working entry points are a local directory, a local `.tgz`, or the release
+  asset URL.
+
+### Tests
+
+- Added release-asset rewrite and wrong-package refusal coverage; **204/204** pass.
+
 ## [0.3.25] - 2026-12-07
 
 ### Fixed

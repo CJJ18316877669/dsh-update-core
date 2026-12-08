@@ -2,6 +2,18 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.29] - 2026-12-08
+
+### Notes
+
+- Version-only release. DSH's plugin manager renders its own **更新到 x.y.z**
+  button in the top-right of a plugin's detail page, but only for packages
+  sourced from a registry (`pkg.update === 'registry'`). Local `file:` and
+  `link:` installs are excluded by design — the manager reports them as
+  "uninstall and reinstall to update". Publishing this release is what makes that
+  native button appear for 0.3.28 installs, so it exercises a path the plugin no
+  longer needs to implement itself.
+
 ## [0.3.28] - 2026-12-08
 
 ### Added

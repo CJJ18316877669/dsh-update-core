@@ -1,6 +1,6 @@
 {
   "name": "dsh-update-core-plugin",
-  "version": "0.3.28",
+  "version": "0.3.29",
   "private": false,
   "type": "module",
   "description": "One-click Desktop update for DeepSeek Harness with compatible plugin selection",

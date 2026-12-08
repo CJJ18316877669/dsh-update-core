@@ -2,6 +2,29 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.28] - 2026-12-08
+
+### Added
+
+- The plugin is published on npm as `dsh-update-core-plugin`, so DSH's
+  **添加插件** dialog accepts the bare package name. A registry install records an
+  ordinary version dependency (`"dsh-update-core-plugin": "0.3.28"`), which is the
+  most robust self-update form: no Git URL and no release-asset URL is involved.
+
+### Fixed
+
+- The plugin declared **no version contract at all** — no `engines.dsh`, no peer
+  ranges — so `compat()` returned `no-version-contract`, every candidate was
+  unverified, and the conservative planner refused to update it. A registry
+  install could therefore never update itself. Added `engines.dsh: ">=0.2.0"`
+  and the optional `@deepseek-ai/dsh-client-ui-slots` peer, and a test asserts
+  the manifest keeps a usable contract.
+
+### Notes
+
+- npm's staged publishing created a `0.0.0-stage` placeholder when the name was
+  first claimed; the real version is now `latest`, and the placeholder is inert.
+
 ## [0.3.27] - 2026-12-08
 
 ### Added

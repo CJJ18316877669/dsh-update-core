@@ -150,6 +150,33 @@ test('plugin plan: workspace peers retain source compatibility semantics', () =>
   assert.equal(state.range, 'workspace:^');
 });
 
+test('self-update: the plugin declares a contract so it can update itself', async () => {
+  // Without engines.dsh or peer ranges, compat() reports "no-version-contract",
+  // every candidate is unverified, and the conservative plan refuses to update —
+  // so a plugin with no declared contract can never update itself from a registry.
+  const { readFileSync } = await import('node:fs');
+  const manifest = JSON.parse(readFileSync(
+    new URL('../plugin/package.json', import.meta.url), 'utf8',
+  ));
+  const state = compat(manifest, '0.2.2-rc.5');
+  assert.equal(state.status, 'ok', `expected a usable contract, got ${state.status}: ${state.reason}`);
+  assert.equal(state.source, COMPAT_SOURCES.engines);
+
+  // With the contract in place, a newer release is offered.
+  const plan = createPluginPlan(
+    { 'dsh-update-core-plugin': manifest.version },
+    new Map([['dsh-update-core-plugin', manifest]]),
+    new Map([['dsh-update-core-plugin', [
+      { version: manifest.version, deprecated: false, manifest },
+      { version: '99.0.0', deprecated: false, manifest: { ...manifest, version: '99.0.0' } },
+    ]]]),
+    '0.2.2-rc.5',
+    new Set(['dsh-update-core-plugin']),
+  );
+  assert.equal(plan.items[0].action, 'update');
+  assert.equal(plan.items[0].version, '99.0.0');
+});
+
 test('self-update: a name-installed plugin resolves newer versions from the registry', () => {
   // The install target of a registry item is a bare version. `version` must be
   // reported too, because the helper reads `version` while the UI reads `to`;

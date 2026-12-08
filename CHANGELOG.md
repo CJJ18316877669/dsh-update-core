@@ -2,6 +2,29 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.27] - 2026-12-08
+
+### Added
+
+- The plugin is publishable to npm, so DSH's **添加插件** dialog accepts the plain
+  package name `dsh-update-core-plugin` — no path, tarball or Git URL. The
+  manifest dropped `private`, gained `publishConfig` (`access: public`,
+  `registry: https://registry.npmjs.org`), `homepage`, `bugs` and `keywords`, and
+  `docs/NPMPUBLISH.md` documents the release steps. Publishing itself needs the
+  account owner's `npm login`; the repository only prepares the package.
+
+### Fixed
+
+- A registry update reported `to` but not `version`. The helper reads `version`
+  while the settings page reads `to`, so an item taken from the registry had no
+  resolved version and the plan row rendered incompletely. Both fields are now
+  set, and a regression test pins it.
+
+### Tests
+
+- Added registry-install resolution coverage, including that a deprecated higher
+  version is skipped; **205/205** pass.
+
 ## [0.3.26] - 2026-12-07
 
 ### Added

@@ -557,7 +557,18 @@ export function createPluginPlan(dependencies, installedManifests, available, ta
       continue;
     }
     if (isVersionUpgrade(best, currentVersion)) {
-      items.push({ name, action: 'update', from: currentVersion, to: best.version, source: 'registry', reason: 'compatible-newer-version' });
+      // `to` is the install target and `version` the resolved release. Both are
+      // reported so the helper (which reads `version`) and the UI agree, and so
+      // a registry item looks like a Git or asset item to the rest of the run.
+      items.push({
+        name,
+        action: 'update',
+        from: currentVersion,
+        to: best.version,
+        version: best.version,
+        source: 'registry',
+        reason: 'compatible-newer-version',
+      });
       continue;
     }
     // Requirement: never disable a plugin merely because its newest release is

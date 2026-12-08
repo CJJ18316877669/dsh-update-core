@@ -1,7 +1,7 @@
 {
   "name": "dsh-update-core-plugin",
-  "version": "0.3.26",
-  "private": true,
+  "version": "0.3.27",
+  "private": false,
   "type": "module",
   "description": "One-click Desktop update for DeepSeek Harness with compatible plugin selection",
   "license": "MIT",
@@ -9,6 +9,21 @@
     "type": "git",
     "url": "git+https://github.com/CJJ18316877669/dsh-update-core.git",
     "directory": "plugin"
+  },
+  "homepage": "https://github.com/CJJ18316877669/dsh-update-core#readme",
+  "bugs": {
+    "url": "https://github.com/CJJ18316877669/dsh-update-core/issues"
+  },
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "updater"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
   },
   "main": "lib/index.js",
   "exports": {

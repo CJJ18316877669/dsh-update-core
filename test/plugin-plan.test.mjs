@@ -150,6 +150,32 @@ test('plugin plan: workspace peers retain source compatibility semantics', () =>
   assert.equal(state.range, 'workspace:^');
 });
 
+test('self-update: a name-installed plugin resolves newer versions from the registry', () => {
+  // The install target of a registry item is a bare version. `version` must be
+  // reported too, because the helper reads `version` while the UI reads `to`;
+  // a missing one silently broke the row that the page renders.
+  const plan = createPluginPlan(
+    { 'dsh-update-core-plugin': '0.3.26' },
+    new Map([['dsh-update-core-plugin', {
+      name: 'dsh-update-core-plugin',
+      version: '0.3.26',
+      engines: { dsh: '>=0.2.0' },
+    }]]),
+    new Map([['dsh-update-core-plugin', [
+      { version: '0.3.26', deprecated: false, manifest: { engines: { dsh: '>=0.2.0' } } },
+      { version: '0.3.27', deprecated: false, manifest: { engines: { dsh: '>=0.2.0' } } },
+      { version: '0.3.90', deprecated: true, manifest: { engines: { dsh: '>=0.2.0' } } },
+    ]]]),
+    '0.2.2-rc.5',
+    new Set(['dsh-update-core-plugin']),
+  );
+  const item = plan.items[0];
+  assert.equal(item.action, 'update');
+  assert.equal(item.source, 'registry');
+  assert.equal(item.to, '0.3.27');
+  assert.equal(item.version, '0.3.27', 'the resolved version must be reported, not only the target');
+});
+
 test('self-update: a file: install resolves its updates from the declared repository', () => {
   // A checkout install records no release channel, so the manifest's repository
   // is the only thing that can point at the releases. This is what lets a

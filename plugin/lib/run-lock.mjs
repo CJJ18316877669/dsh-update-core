@@ -52,10 +52,15 @@ export async function readRunLock(lockPath, ttlMs = RUN_LOCK_TTL_MS) {
     const ageMs = Date.now() - info.mtimeMs;
     const fresh = ageMs <= ttlMs;
     const ownerAlive = isProcessAlive(owner?.pid);
+    // A lock without a readable owner proves nothing about a live run: it is the
+    // residue of a crash between create and write. Treating it as active blocked
+    // every update until the TTL expired, and `orphaned` stayed false so nothing
+    // could reclaim it. An unreadable owner is therefore orphaned, not active.
+    const identifiable = owner !== null && ownerAlive !== null;
     return {
-      active: fresh && ownerAlive !== false,
+      active: fresh && identifiable && ownerAlive !== false,
       stale: ageMs > ttlMs,
-      orphaned: fresh && ownerAlive === false,
+      orphaned: !identifiable || (fresh && ownerAlive === false),
       owner,
       ownerAlive,
       ageMs,
@@ -148,6 +153,11 @@ export async function touchRunLock(lockPath, run) {
 export async function releaseRunLock(lockPath, run) {
   const owner = await readOwner(lockPath);
   if (owner && run && owner.run !== run) return false;
+  // A caller that names its run must not delete a lock it cannot attribute:
+  // an unreadable owner can be another run's lock seen through a transient
+  // error, and deleting it would let a second update start alongside the first.
+  // The TTL reclaims such a lock instead.
+  if (!owner && run) return false;
   try {
     await unlink(lockPath);
     return true;

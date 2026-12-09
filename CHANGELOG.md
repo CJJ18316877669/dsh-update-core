@@ -2,6 +2,87 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.30] - 2026-12-09
+
+A full source audit. Every item below was reproduced against the shipped code
+before being fixed.
+
+### Fixed — the updater could produce an uninstallable spec
+
+- A `file:` / `link:` install was offered an in-place update whose target was the
+  old path with `#<ref>` appended (`file:.../dir#v0.3.30`). pnpm rejects that, so
+  the run failed after the core installer step. Local installs now report
+  `local-source-manual-update` and the newer version as `candidateVersion`: the
+  page can say an update exists, and the plan never hands the helper a spec it
+  cannot install.
+- A release asset whose file name did not belong to the package fell back to the
+  same ref-appending, producing a URL that still pointed at the OLD asset. It is
+  now `release-asset-mismatch` and no target is produced.
+- `withGitRef()` rebuilt the fragment from `path:` parameters only, dropping any
+  other parameter and reordering the rest. It now substitutes the ref in place.
+
+### Fixed — compatibility misjudgements
+
+- `resolvePluginVersions()` projected a registry candidate's manifest to
+  `{engines, peerDependencies}`, dropping `dsh`. The two author-declared
+  fallbacks therefore never applied on the registry channel, and a plugin that
+  declares only `dsh.engines.dsh` stayed "unverified" forever.
+- A malformed **author** field (`dsh.compatibility.dsh: 'workspace:^'`) was
+  counted as a core-update blocker, contradicting the documented rule that author
+  fields can only turn "unknown" into a verdict. Blockers now require a
+  host-enforced source (`engines.dsh`, `peerDependencies`) for `invalid`, while
+  `incompatible` still blocks from any source.
+- An unreadable installed version made `currentVersion` empty, which made every
+  comparison false and surfaced `already-current`. It is now reported as
+  `unknown-installed-version` with the recorded spec as `from`.
+
+### Fixed — the update could hang or lie about success
+
+- `waitDesktopRunning()` accepted `launchedAt` and never used it: any live process
+  of the executable satisfied the wait. A leftover instance, or NSIS auto-start
+  racing the launch, could therefore report a healthy restart while the process
+  this helper spawned had already exited. The pid returned by `launchDesktop()`
+  is now required.
+- `run()`'s timeout path required both `treeKilled` **and** `childClosed`, so a
+  grandchild holding the stdout pipe left the promise pending forever. The tree
+  kill now starts a bounded grace timer that resolves regardless.
+- The supervisor waited for the helper's `close` with no deadline while its lock
+  heartbeat kept the run lock fresh, so a hung helper blocked every future update
+  indefinitely. It now has a 30-minute ceiling and kills the child.
+- After the startup-log watch (which can take tens of seconds) the app's liveness
+  was not re-checked, so a crash after `settled` was reported as a healthy update.
+- A rollback restore treated the presence of `package-lock.json` as a usable pnpm
+  lockfile and retried with `--frozen-lockfile`, so the restore failed on a
+  profile that had no pnpm lock at all — exactly when a rollback matters.
+
+### Fixed — lock and UI
+
+- An empty or corrupt lock file (crash between create and write) read as
+  `active` while `orphaned` stayed false, blocking updates for the whole TTL with
+  no way to reclaim. An unattributable lock is now orphaned.
+- `releaseRunLock()` deleted a lock whose owner it could not read, which could
+  remove another run's lock. It now declines and leaves reclamation to the TTL.
+- The "update all plugins" button was disabled whenever HMR was unavailable, even
+  though the backend supports updating plugins through the restart path and the
+  confirmation dialog already explains that. It is now disabled only for an empty
+  queue or a busy updater.
+- The "current version incompatible" tag is now driven by `plan.blockers`, so a
+  malformed author field no longer labels a working plugin as incompatible.
+
+### Fixed — documentation drift
+
+- README version header (0.3.17), test counts (200 / 162), history depth (30),
+  rollback button labels, and the claim that local installs self-update all
+  disagreed with the code; `SECURITY.md` still described `pruneOldArtifacts` as
+  report-only-by-default when it prunes by default.
+
+### Tests
+
+- Added release-asset mismatch, uninstallable local source, unknown installed
+  version, author-field blocker scoping, fragment-parameter preservation,
+  unreadable/corrupt lock ownership, lock release safety, and launch-pid
+  coverage; **215/215** pass.
+
 ## [0.3.29] - 2026-12-08
 
 ### Notes

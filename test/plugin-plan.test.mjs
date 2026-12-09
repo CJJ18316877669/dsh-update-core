@@ -242,7 +242,11 @@ test('self-update: the subdirectory is part of the identity, not just the repo',
   assert.equal(updateSourceOf(nested, 'file:C:/x').directory, 'plugin');
 });
 
-test('self-update: a file: item is offered as an update from its repository', () => {
+test('self-update: a local file: install is not offered an in-place update', () => {
+  // A `file:` spec is a filesystem path. Appending `#<ref>` to one produces
+  // `file:.../dir#v0.3.24`, which pnpm rejects, so offering the update would fail
+  // mid-run with a spec the helper cannot install. A local copy is replaced by
+  // reinstalling, and the plan says so instead.
   const plan = createPluginPlan(
     { 'dsh-self': 'file:C:/Users/x/source/dsh-update-core-plugin-0.3.23' },
     new Map([['dsh-self', { version: '0.3.23', engines: { dsh: '>=0.2.0' } }]]),
@@ -255,9 +259,135 @@ test('self-update: a file: item is offered as an update from its repository', ()
       }]]),
     },
   );
-  assert.equal(plan.items[0].action, 'update');
-  assert.equal(plan.items[0].source, 'github');
-  assert.equal(plan.items[0].version, '0.3.24');
+  const item = plan.items[0];
+  assert.equal(item.action, 'keep');
+  assert.equal(item.reason, 'local-source-manual-update');
+  assert.equal(item.to, null);
+  // The newer release is still reported so the page can tell the user one exists.
+  assert.equal(item.candidateVersion, '0.3.24');
+});
+
+test('self-update: link: installs are treated the same as file:', () => {
+  const plan = createPluginPlan(
+    { 'dsh-link': 'link:C:/Users/x/source/dsh-wrap' },
+    new Map([['dsh-link', { version: '1.0.0', engines: { dsh: '>=0.2.0' } }]]),
+    new Map(),
+    '0.2.2-rc.5',
+    new Set(['dsh-link']),
+    {
+      github: new Map([['dsh-link', {
+        versions: [{ version: '1.1.0', ref: 'v1.1.0', manifest: { engines: { dsh: '>=0.2.0' } } }],
+      }]]),
+    },
+  );
+  assert.equal(plan.items[0].reason, 'local-source-manual-update');
+});
+
+test('self-update: a release asset that names another package is never offered', () => {
+  // The repository ships a library and a plugin. A plugin installed from the
+  // LIBRARY's asset cannot be upgraded by rewriting that URL — it would download
+  // a different package — and appending `#ref` to a tarball URL is meaningless.
+  const libraryAsset = 'https://github.com/CJJ18316877669/dsh-update-core/releases/download'
+    + '/v0.3.29/dsh-update-core-0.3.29.tgz';
+  const plan = createPluginPlan(
+    { 'dsh-update-core-plugin': libraryAsset },
+    new Map([['dsh-update-core-plugin', {
+      version: '0.3.29',
+      repository: { url: 'https://github.com/CJJ18316877669/dsh-update-core', directory: 'plugin' },
+      engines: { dsh: '>=0.2.0' },
+    }]]),
+    new Map(),
+    '0.2.2-rc.5',
+    new Set(['dsh-update-core-plugin']),
+    {
+      github: new Map([['dsh-update-core-plugin', {
+        versions: [{
+          version: '0.3.30',
+          ref: 'v0.3.30',
+          manifest: { engines: { dsh: '>=0.2.0' } },
+        }],
+      }]]),
+    },
+  );
+  const item = plan.items[0];
+  assert.equal(item.action, 'keep');
+  assert.equal(item.reason, 'release-asset-mismatch');
+  assert.equal(item.to, null, 'no target may be produced from another package asset');
+});
+
+test('self-update: an unreadable installed version is not reported as up to date', () => {
+  // `from` used to fall back to an empty string, which made every comparison
+  // false and surfaced "already-current" — telling the user they were current
+  // while the installed version was simply unknown.
+  const plan = createPluginPlan(
+    { 'dsh-x': '^1.0.0' },
+    new Map(),
+    new Map([['dsh-x', [{ version: '1.5.0', manifest: { engines: { dsh: '>=0.2.0' } } }]]]),
+    '0.2.2-rc.5',
+    new Set(['dsh-x']),
+  );
+  const item = plan.items[0];
+  assert.equal(item.action, 'keep');
+  assert.equal(item.reason, 'unknown-installed-version');
+  assert.notEqual(item.reason, 'already-current');
+  assert.equal(item.from, '^1.0.0');
+});
+
+test('plugin plan: a malformed author field never blocks a core update', () => {
+  // Only the host-enforced contract can make an installed plugin genuinely
+  // incompatible. A typo in dsh.* used to be reported as "incompatible with the
+  // target core" and lock every core update out.
+  const typo = createPluginPlan(
+    { 'dsh-y': '1.0.0' },
+    new Map([['dsh-y', { version: '1.0.0', dsh: { compatibility: { dsh: 'workspace:^' } } }]]),
+    new Map(),
+    '0.2.2-rc.5',
+    new Set(['dsh-y']),
+  );
+  assert.equal(typo.blockers.length, 0);
+  assert.equal(typo.items[0].installedCompatibility, 'invalid');
+
+  // The enforced sources still block, so real incompatibilities are not lost.
+  const enforced = createPluginPlan(
+    { 'dsh-z': '1.0.0' },
+    new Map([['dsh-z', { version: '1.0.0', peerDependencies: { '@deepseek-ai/dsh': '>=9.0.0' } }]]),
+    new Map(),
+    '0.2.2-rc.5',
+    new Set(['dsh-z']),
+  );
+  assert.equal(enforced.blockers.length, 1);
+  assert.equal(enforced.blockers[0].status, 'incompatible');
+
+  const malformedEnforced = createPluginPlan(
+    { 'dsh-w': '1.0.0' },
+    new Map([['dsh-w', { version: '1.0.0', engines: { dsh: 'not-a-range' } }]]),
+    new Map(),
+    '0.2.2-rc.5',
+    new Set(['dsh-w']),
+  );
+  assert.equal(malformedEnforced.blockers.length, 1);
+  assert.equal(malformedEnforced.blockers[0].status, 'invalid');
+});
+
+test('self-update: pinning a Git ref preserves every other fragment parameter', () => {
+  const spec = 'git+https://github.com/o/r.git#abc1234def&path:plugin&foo:bar';
+  const plan = createPluginPlan(
+    { 'dsh-g': spec },
+    new Map([['dsh-g', { version: '1.0.0', engines: { dsh: '>=0.2.0' } }]]),
+    new Map(),
+    '0.2.2-rc.5',
+    new Set(['dsh-g']),
+    {
+      github: new Map([['dsh-g', {
+        versions: [{ version: '1.1.0', ref: 'v1.1.0', manifest: { engines: { dsh: '>=0.2.0' } } }],
+      }]]),
+    },
+  );
+  const to = plan.items[0].to;
+  assert.match(to, /#v1\.1\.0/);
+  assert.match(to, /&path:plugin/);
+  assert.match(to, /&foo:bar/, 'unknown fragment parameters must survive');
+  assert.doesNotMatch(to, /abc1234def/);
 });
 
 test('self-update: a release tarball install updates to the next release asset', () => {

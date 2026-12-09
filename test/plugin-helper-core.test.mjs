@@ -180,3 +180,19 @@ test('helper close: the forced pass never kills the tree hosting the update', as
   assert.deepEqual(args, ['/F', '/PID', '7']);
   assert.equal(args.some((value) => value.startsWith('-')), false);
 });
+
+test('helper relaunch: an unrelated live process never counts as our launch', async () => {
+  // The Desktop is single-instance, so a leftover or NSIS-started instance can be
+  // alive while the process we spawned has already exited. Reporting success on
+  // "some process exists" is exactly the false-positive that was fixed once
+  // already, so the pid we launched is now required.
+  const module = await import('../plugin/lib/helper.mjs');
+  // A pid that cannot belong to the Desktop (and is certainly not the one we
+  // "launched") must never satisfy the wait.
+  const outcome = await module.waitDesktopRunning(Date.now(), 0, 4_000_000);
+  assert.equal(outcome.ok, false);
+  assert.ok(
+    outcome.reason === 'launch-exited-immediately' || /cannot list processes/.test(outcome.reason),
+    `unexpected reason: ${outcome.reason}`,
+  );
+});

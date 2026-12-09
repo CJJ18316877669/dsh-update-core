@@ -236,13 +236,13 @@ function withGitRef(spec, ref) {
   const fragment = hash === -1 ? '' : spec.slice(hash + 1);
   if (!fragment) return `${base}#${ref}`;
   const parameters = fragment.split('&');
-  // `path:` names the package directory; it is never the ref. Everything else
-  // in the fragment is the old ref (a commit, tag, or branch).
-  const kept = parameters.filter((part) => part.startsWith('path:'));
-  const hasPath = kept.length > 0;
-  if (!hasPath) return `${base}#${ref}`;
-  // pnpm reads the ref before `&path:`: `<url>#<ref>&path:<dir>`.
-  return `${base}#${ref}&${kept.join('&')}`;
+  // `path:` names the package directory, never the ref. Replace the ref in
+  // place so every other fragment parameter survives and the order pnpm reads
+  // (ref first, then `&path:`) is preserved.
+  const index = parameters.findIndex((part) => !part.startsWith('path:'));
+  if (index === -1) return `${base}#${ref}&${parameters.join('&')}`;
+  parameters[index] = ref;
+  return `${base}#${parameters.join('&')}`;
 }
 
 function pickCompatible(versions, targetCore) {
@@ -344,7 +344,14 @@ export async function resolvePluginVersions(names, registry = DEFAULT_REGISTRY, 
           version,
           deprecated: Boolean(meta && meta.deprecated),
           repository: meta?.repository || packument.repository || null,
-          manifest: meta ? { engines: meta.engines, peerDependencies: meta.peerDependencies } : null,
+          // The projection must carry every field compat() reads. Dropping `dsh`
+          // here made the author-declared fallbacks invisible on the registry
+          // channel, so a plugin that declares only dsh.engines.dsh was judged
+          // "unverified" forever while the same manifest installed locally was
+          // measured correctly.
+          manifest: meta
+            ? { name: meta.name, version: meta.version, engines: meta.engines, peerDependencies: meta.peerDependencies, dsh: meta.dsh }
+            : null,
         })));
       } catch (error) {
         result.set(name, []);
@@ -433,6 +440,22 @@ function isVersionUpgrade(candidate, currentVersion) {
   );
 }
 
+/**
+ * The compatibility sources the running host enforces on its own.
+ *
+ * A malformed range here is a real defect: the host would refuse the plugin.
+ * The author-declared fallbacks are only consulted when the host sees no
+ * contract at all, so a typo in one must not be reported as "incompatible with
+ * the target core" and lock the updater out of every core update.
+ */
+const ENFORCED_COMPAT_SOURCES = new Set([COMPAT_SOURCES.engines, COMPAT_SOURCES.peers]);
+
+function blocksCoreUpdate(item) {
+  if (item.installedCompatibility === 'incompatible') return true;
+  return item.installedCompatibility === 'invalid'
+    && ENFORCED_COMPAT_SOURCES.has(item.installedContract);
+}
+
 export function createPluginPlan(dependencies, installedManifests, available, targetCore, bundles = new Set(), options = {}) {
   const ignored = options.ignored instanceof Map ? options.ignored : new Map();
   const github = options.github instanceof Map ? options.github : new Map();
@@ -462,6 +485,13 @@ export function createPluginPlan(dependencies, installedManifests, available, ta
       && !/^(?:file:|link:|git|github:|https?:|workspace:)/.test(spec);
     const currentVersion = manifest?.version || parseInstalledVersion(spec) || '';
     const installedRepo = repositoryOf(manifest);
+    // Without a readable installed version nothing can be compared, so the item
+    // is reported as such instead of falling through to "already-current" — a
+    // claim that would tell the user they are up to date while they are not.
+    if (!currentVersion) {
+      items.push({ name, action: 'keep', from, to: null, reason: 'unknown-installed-version' });
+      continue;
+    }
 
     if (!registry) {
       const githubInfo = github.get(name);
@@ -499,12 +529,45 @@ export function createPluginPlan(dependencies, installedManifests, available, ta
         continue;
       }
       if (isVersionUpgrade(best, currentVersion)) {
-        // A release tarball keeps its shape across versions: only the tag and
-        // the file name carry the version. Rewriting those two is what lets an
-        // install taken from a GitHub release asset update itself, which a
-        // monorepo cannot offer through a Git spec (pnpm ignores `&path:`).
-        const target = releaseAssetFor(spec, name, best.ref || `v${best.version}`, best.version)
-          || withGitRef(spec, best.ref || best.version);
+        const ref = best.ref || `v${best.version}`;
+        // A local copy has no release channel of its own: the recorded spec is a
+        // filesystem path, and appending `#<ref>` to one produces a spec pnpm
+        // rejects (`file:.../dir#v1.2.3`). Offering such an update would fail
+        // mid-run, so the truth is that a local install is replaced by
+        // reinstalling, not updated in place.
+        if (/^(?:file:|link:)/.test(spec)) {
+          items.push({
+            name,
+            action: 'keep',
+            from: currentVersion,
+            to: null,
+            candidateVersion: best.version,
+            reason: 'local-source-manual-update',
+          });
+          continue;
+        }
+        let target;
+        if (/\/releases\/download\//.test(spec)) {
+          // A release tarball keeps its shape across versions: only the tag and
+          // the file name carry the version. When the asset does not belong to
+          // this package the rewrite returns null, and falling back to a Git ref
+          // would hand the helper a URL that still points at the OLD tarball with
+          // a meaningless `#ref` appended.
+          target = releaseAssetFor(spec, name, ref, best.version);
+          if (!target) {
+            items.push({
+              name,
+              action: 'keep',
+              from: currentVersion,
+              to: null,
+              candidateVersion: best.version,
+              reason: 'release-asset-mismatch',
+            });
+            continue;
+          }
+        } else {
+          target = withGitRef(spec, ref);
+        }
         items.push({
           name,
           action: 'update',
@@ -613,14 +676,14 @@ export function createPluginPlan(dependencies, installedManifests, available, ta
       item.action !== 'update'
       && !looksLikeCore(item.name)
       && isPluginDependency(item.name, bundles)
-      && (item.installedCompatibility === 'incompatible' || item.installedCompatibility === 'invalid')
+      && blocksCoreUpdate(item)
     )).length,
     blockers: items
       .filter((item) => (
         item.action !== 'update'
         && !looksLikeCore(item.name)
         && isPluginDependency(item.name, bundles)
-        && (item.installedCompatibility === 'incompatible' || item.installedCompatibility === 'invalid')
+        && blocksCoreUpdate(item)
       ))
       .map((item) => ({
         name: item.name,

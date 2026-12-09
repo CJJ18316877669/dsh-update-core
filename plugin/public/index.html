@@ -681,14 +681,18 @@
 
     const pluginOnly = data.pluginUpdate || {};
     const pluginCount = Number(pluginOnly.count || 0);
-    $('updateAllPlugins').disabled = busy || !pluginOnly.available || pluginCount === 0;
-    $('updateAllPlugins').title = pluginOnly.available
-      ? (pluginCount === 0
-        ? '没有待更新的插件'
-        : (Number(pluginOnly.hotCount || 0) === pluginCount
-          ? '逐个更新全部插件，不关闭也不重启应用'
-          : '部分插件需重启后生效；会先更新可热更的，其余提示重启'))
-      : '当前无法独立更新插件（' + (pluginOnly.reason || 'unknown') + '）';
+    const hotCount = Number(pluginOnly.hotCount || 0);
+    // Without HMR the backend still updates plugins, it just has to restart the
+    // app to apply them. Disabling the button would hide a capability the run
+    // supports, so only an empty queue (or a busy updater) blocks it.
+    $('updateAllPlugins').disabled = busy || pluginCount === 0;
+    $('updateAllPlugins').title = pluginCount === 0
+      ? '没有待更新的插件'
+      : (hotCount === pluginCount
+        ? '逐个更新全部插件，不关闭也不重启应用'
+        : (hotCount === 0
+          ? '这些插件需要重启后生效；应用会被关闭并重新启动'
+          : '部分插件可热更，其余需要重启后生效'));
 
     const hasCoreRollback = Boolean(data.rollback?.core);
     const hasProfileRollback = Boolean(data.rollback?.profile);
@@ -717,7 +721,11 @@
       } else if (item.installedCompatibility === 'unknown') {
         action += ' <span class="tag muted" title="插件未声明任何可判定的兼容契约">未声明</span>';
       }
-      if (item.action !== 'update' && (item.installedCompatibility === 'incompatible' || item.installedCompatibility === 'invalid')) {
+      // Only a condition the running host enforces makes an installed plugin
+      // truly incompatible; a malformed author-declared field is surfaced as a
+      // normal "not declared" row instead of claiming the plugin cannot run.
+      const blockerNames = new Set((data.plan?.blockers || []).map((entry) => entry.name));
+      if (item.action !== 'update' && blockerNames.has(item.name)) {
         action += ' <span class="tag warn">当前版本不兼容</span>';
       }
 

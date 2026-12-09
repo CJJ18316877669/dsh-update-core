@@ -98,3 +98,52 @@ test('run lock: ownership can transfer to the supervisor and heartbeat refreshes
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test('run lock: an unreadable owner is orphaned, not active', async () => {
+  // A crash between create and write leaves an empty lock file. Reading that as
+  // "active" blocked every update for the whole TTL while `orphaned` stayed
+  // false, so nothing could reclaim it either.
+  const home = await mkdtemp(join(tmpdir(), 'dsh-run-lock-empty-'));
+  const lock = join(home, 'update.lock');
+  try {
+    await writeFile(lock, '');
+    const observed = await readRunLock(lock);
+    assert.equal(observed.owner, null);
+    assert.equal(observed.active, false, 'a lock with no owner cannot prove a live run');
+    assert.equal(observed.orphaned, true, 'it must be reclaimable without waiting for the TTL');
+
+    const next = await acquireRunLock(lock, '2026-12-09T01-00-00-000Z');
+    assert.equal(next.ok, true);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('run lock: a corrupt owner is treated the same as a missing one', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-run-lock-corrupt-'));
+  const lock = join(home, 'update.lock');
+  try {
+    await writeFile(lock, '{not json');
+    const observed = await readRunLock(lock);
+    assert.equal(observed.active, false);
+    assert.equal(observed.orphaned, true);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('run lock: releasing never deletes a lock it cannot attribute', async () => {
+  // Deleting an unattributable lock would let a second update start while the
+  // first one still holds it; the TTL is the only safe reclaimer.
+  const home = await mkdtemp(join(tmpdir(), 'dsh-run-lock-release-'));
+  const lock = join(home, 'update.lock');
+  try {
+    await writeFile(lock, '');
+    assert.equal(await releaseRunLock(lock, 'some-run'), false);
+    assert.equal((await readRunLock(lock)).owner, null);
+    // A caller that names no run may still clear it outright.
+    assert.equal(await releaseRunLock(lock), true);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});

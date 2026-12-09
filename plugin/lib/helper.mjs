@@ -90,11 +90,13 @@ function run(command, args, options = {}) {
     let timedOut = false;
     let childClosed = false;
     let treeKilled = false;
+    let forceFinish = null;
     const timeoutMessage = `command timed out after ${timeoutMs} ms`;
     const finish = (code, extra = '') => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(forceFinish);
       resolvePromise({
         code,
         stdout,
@@ -103,8 +105,18 @@ function run(command, args, options = {}) {
       });
     };
     const finishTimeout = () => {
-      if (!childClosed || !treeKilled) return;
-      finish(124, timeoutMessage);
+      // Only the killed tree gates the result. Waiting for `close` as well can
+      // hang forever: a grandchild that inherited the pipe keeps it open, so
+      // `close` never fires and the run would never reach a terminal state.
+      // Give the pipes a short grace to flush, then resolve anyway.
+      if (!treeKilled) return;
+      if (childClosed) {
+        finish(124, timeoutMessage);
+        return;
+      }
+      if (forceFinish) return;
+      forceFinish = setTimeout(() => finish(124, timeoutMessage), 5_000);
+      forceFinish.unref?.();
     };
     const terminateTree = async () => {
       try { child.kill(); } catch { /* best effort */ }
@@ -201,7 +213,9 @@ async function launchDesktop(logPath = '') {
     child.once('spawn', resolvePromise);
     child.once('error', reject);
   });
+  const pid = child.pid;
   child.unref();
+  return pid;
 }
 
 async function desktopProcesses() {
@@ -367,30 +381,48 @@ async function watchStartupLog(logPath) {
  * The Desktop is single-instance: when any other process of the same executable
  * is still alive, a freshly spawned instance hands its request to that instance
  * and exits at once. `spawn` still reports success, so a launch can "succeed"
- * while no new instance exists. Requiring a live process that started after the
- * launch is the only reliable proof.
+ * while no new instance exists.
+ *
+ * Requiring the exact process this helper spawned is the only reliable proof.
+ * Listing the executable is not enough: a leftover instance, or NSIS auto-start
+ * racing the launch, satisfies "some process exists" while the process we
+ * started has already exited.
  *
  * @param {number} launchedAt Epoch milliseconds taken before the spawn.
- * @param {number} timeoutMs How long to wait for it to appear.
+ * @param {number} [timeoutMs] How long to wait for it to appear.
+ * @param {number} [expectedPid] The pid `launchDesktop` returned.
  * @returns {Promise<{ok: boolean, pids?: number[], reason?: string}>}
  */
-async function waitDesktopRunning(launchedAt, timeoutMs = 30_000) {
+async function waitDesktopRunning(launchedAt, timeoutMs = 30_000, expectedPid = undefined) {
   const deadline = Date.now() + timeoutMs;
+  let listing = { ok: false, error: 'not enumerated yet' };
+  let vanished = false;
   for (;;) {
-    const listing = await desktopProcesses();
-    if (listing.ok && listing.pids.length > 0) {
-      return { ok: true, pids: listing.pids };
+    listing = await desktopProcesses();
+    if (listing.ok) {
+      if (expectedPid === undefined) {
+        if (listing.pids.length > 0) return { ok: true, pids: listing.pids };
+      } else if (listing.pids.includes(expectedPid)) {
+        return { ok: true, pids: listing.pids };
+      } else {
+        // The process we spawned is no longer alive. A fresh instance cannot
+        // appear later, so stop waiting and report the real cause instead of
+        // burning the whole timeout.
+        vanished = true;
+        break;
+      }
     }
-    if (Date.now() >= deadline) {
-      return {
-        ok: false,
-        reason: listing.ok
-          ? 'launch-exited-immediately'
-          : `cannot list processes: ${listing.error || 'unknown error'}`,
-      };
-    }
+    if (Date.now() >= deadline) break;
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 500));
   }
+  return {
+    ok: false,
+    reason: !listing.ok
+      ? `cannot list processes: ${listing.error || 'unknown error'}`
+      : vanished
+        ? 'launch-exited-immediately'
+        : 'launch-exited-immediately',
+  };
 }
 
 async function launchAndVerify() {
@@ -406,8 +438,8 @@ async function launchAndVerify() {
   await new Promise((resolvePromise) => setTimeout(resolvePromise, 500));
   const launchedAt = Date.now();
   const logPath = appStartupLogPath();
-  await launchDesktop(logPath);
-  const running = await waitDesktopRunning(launchedAt);
+  const launchedPid = await launchDesktop(logPath);
+  const running = await waitDesktopRunning(launchedAt, 30_000, launchedPid);
   if (!running.ok) {
     return {
       ok: false,
@@ -430,7 +462,20 @@ async function launchAndVerify() {
       };
     }
   }
-  return { ...heartbeat, startupLog: logPath ? 'ok' : 'unavailable', pids: running.pids };
+  // The heartbeat was written before the log watch, which can take tens of
+  // seconds. Re-check that the app is still alive, otherwise a crash after
+  // `settled` would be reported as a healthy update and the rollback skipped.
+  const alive = await desktopProcesses();
+  if (!alive.ok || alive.pids.length === 0) {
+    return {
+      ok: false,
+      reason: alive.ok
+        ? '重新启动的 Desktop 在启动验证期间退出'
+        : `无法确认 Desktop 仍在运行：${alive.error || 'unknown error'}`,
+      logPath,
+    };
+  }
+  return { ...heartbeat, startupLog: logPath ? 'ok' : 'unavailable', pids: alive.pids };
 }
 
 async function pnpmInstall(options = {}) {
@@ -506,17 +551,22 @@ async function restoreProfileBackup() {
   const source = dirname(sourcePackage);
   try {
     await restoreProfileConfig(source, profileDir);
-    const frozen = ['pnpm-lock.yaml', 'package-lock.json'].some((name) => (
-      existsSync(join(profileDir, name))
-    ));
+    // pnpm only honours pnpm-lock.yaml; the presence of a package-lock.json says
+    // nothing about whether `--frozen-lockfile` can succeed. Treating it as a
+    // frozen install made the restore fail on a profile that had no pnpm lock at
+    // all — exactly when a rollback matters most.
+    const hasPnpmLock = existsSync(join(profileDir, 'pnpm-lock.yaml'));
     let install = await pnpmInstall({
-      frozen,
+      frozen: hasPnpmLock,
       offline: true,
       timeoutMs: 5 * 60_000,
     });
     const offlineSucceeded = install.code === 0;
     if (!offlineSucceeded) {
-      install = await pnpmInstall({ frozen, offline: false });
+      // The retry must be allowed to rewrite the lockfile: the restored manifest
+      // and the restored lockfile can disagree, and only a non-frozen install can
+      // reconcile them.
+      install = await pnpmInstall({ frozen: false, offline: false });
     }
     if (install.code !== 0) {
       return {

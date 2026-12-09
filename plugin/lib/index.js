@@ -319,8 +319,16 @@ function safePackageName(value) {
     && /^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i.test(value);
 }
 
-function rollbackCapabilities(coreState) {
-  const expired = rollbackPointIsExpired(coreState, { ttlDays: coreState?.rollbackTtlDays });
+/**
+ * @param {object|null} coreState The persisted rollback record.
+ * @param {number} [ttlDays] The configured window. The record itself carries no
+ *   TTL — only legacy records stamped by the cleanup pass do — so reading it
+ *   from there made the page always report the default 3 days even when the
+ *   user configured something else.
+ */
+function rollbackCapabilities(coreState, ttlDays) {
+  const configured = Number.isFinite(Number(ttlDays)) ? Number(ttlDays) : DEFAULT_ROLLBACK_TTL_DAYS;
+  const expired = rollbackPointIsExpired(coreState, { ttlDays: configured });
   // An expired point was released from the recycle bin: its files are gone, so
   // it must not be offered as a way back even if another run rewrote the paths.
   const core = !expired.expired && Boolean(
@@ -338,8 +346,20 @@ function rollbackCapabilities(coreState) {
     coreExpiredReason: expired.reason || null,
     coreAgeDays: Number.isFinite(expired.ageDays) ? expired.ageDays : null,
     coreRemainingDays: Number.isFinite(expired.remainingDays) ? expired.remainingDays : null,
-    coreTtlDays: coreState?.rollbackTtlDays ?? null,
+    coreTtlDays: configured,
   };
+}
+
+/**
+ * The configured rollback window, in days.
+ *
+ * @param {object} config Plugin configuration.
+ * @returns {number} Days a rollback point stays available; `<= 0` disables the
+ *   recycle bin so points are kept forever.
+ */
+function rollbackTtlDays(config) {
+  const raw = Number(config.rollbackTtlDays);
+  return Number.isFinite(raw) ? raw : DEFAULT_ROLLBACK_TTL_DAYS;
 }
 
 export function mountRoutes(webServer, config = {}) {
@@ -445,7 +465,7 @@ export function mountRoutes(webServer, config = {}) {
       }
     }
     const compatibilityRisks = plan.blockers || [];
-    const rollback = rollbackCapabilities(coreState);
+    const rollback = rollbackCapabilities(coreState, rollbackTtlDays(config));
     cache = {
       exe,
       current,
@@ -836,7 +856,7 @@ export function mountRoutes(webServer, config = {}) {
       }
       const coreState = await readCoreState(paths);
       if (!coreState) throw httpError('没有可用的回滚点', 409);
-      const available = rollbackCapabilities(coreState);
+      const available = rollbackCapabilities(coreState, rollbackTtlDays(config));
       if (!available.core && !available.profile) throw httpError('回滚点文件已缺失', 409);
       const targetExe = coreState.rollbackExe || config.desktopExe || await findDesktopExe();
       if (!targetExe) throw httpError('找不到 Desktop 可执行文件', 500);
@@ -1099,9 +1119,7 @@ export async function apply(ctx, config = {}) {
         const appHealthy = heartbeatNow?.state === 'settled'
           && heartbeatNow?.pid === process.pid
           && heartbeatNow?.version === PLUGIN_VERSION;
-        const ttlDays = Number.isFinite(Number(config.rollbackTtlDays))
-          ? Number(config.rollbackTtlDays)
-          : DEFAULT_ROLLBACK_TTL_DAYS;
+        const ttlDays = rollbackTtlDays(config);
 
         // Records written before the recycle bin existed carry no creation
         // time. Stamping them now starts their clock here instead of releasing

@@ -35,3 +35,7 @@ hao/
 
 # WorkBuddy project memory is local-only and may contain private context
 .workbuddy/
+
+# pnpm may drop a lockfile here when a verification command runs;
+# this project is npm-only and the stray file is empty.
+pnpm-lock.yaml

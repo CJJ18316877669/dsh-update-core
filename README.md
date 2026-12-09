@@ -1,12 +1,12 @@
 # DeepSeek Harness 一键更新器
 
-> 版本：0.3.17<br>
-> 日期：2026-11-15<br>
+> 版本：0.3.30<br>
+> 日期：2026-12-09<br>
 > 适用：DeepSeek Harness（`dsh`）0.2.x，Cordis「一切皆插件」架构<br>
 > 状态：**Windows + nightly 早期预览（Beta）**<br>
 > 目标：一个按钮完成 Harness 版本更新，为可验证的插件选择兼容版本，并在失败时恢复核心与 profile；无法确认兼容性的插件保持当前版本。
 
-**当前状态：`dsh-update-core@0.3.29` 与 `dsh-update-core-plugin@0.3.29` 可运行、可测试、可复用，仅支持 Windows x64。** 206 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
+**当前状态：`dsh-update-core@0.3.30` 与 `dsh-update-core-plugin@0.3.30` 可运行、可测试、可复用，仅支持 Windows x64。** 215 项自动化测试通过；已提供 Desktop 设置页 DSH 插件，可一键更新核心与兼容插件；已覆盖真实 `cordis.patch.yml` 禁用/逐字节恢复、staging 启动门控、原子切换、独立 watchdog、跨平台路径与进程树、默认关闭的遥测上报、真实 registry SRI 冒烟，以及 live 原型。真实 Node 24 + dsh staging、Windows Desktop 签名/启动证据见 `docs/REAL_ACCEPTANCE.md`，当前插件的真实核心升级与回滚见 `docs/PLUGIN_ACCEPTANCE.md`。
 
 ### 当前公开预览边界
 
@@ -56,7 +56,7 @@ Desktop 的定位不依赖固定安装目录：优先使用运行中的进程路
 - 可对单个插件“忽略此版本”，上游再发新版本后会重新提示；
 - 可对单个插件“更新此项”，只更新它自己、不升级核心；插件表格每行都有该按钮，“只更新全部插件”一次处理全部待更新项；
 - 每 6 小时自动检查一次（可通过 `autoCheckHours` 调整）；
-- 展示最近 30 次更新历史，包括核心版本、插件数量和回滚结果。
+- 展示最近 12 次更新历史，包括核心版本、插件数量和回滚结果（`/api/history` 可取到更早的记录）。
 
 ### 只更新插件，不重启
 
@@ -127,7 +127,7 @@ npm run plugin:install -- --home C:\Temp\dsh-e2e-home --profile test --cli 'C:\�
 - **只有同时满足两个条件才会释放**：创建时间超过 TTL，**且**当前进程已写出 `settled` 心跳（证明更新后的应用稳定运行）。缺少任一条都继续保留——「更新流程走完了」本身不足以证明稳定。
 - 创建时间记录在独立的 `rollbackCreatedAt` 字段，因为 `updatedAt` 会被后续每次运行覆盖，用它计时会让 TTL 永远不生效。
 - 释放时删除该回滚点的 `rollback-installer.exe` 与 `profile-backup`，**保留 run 目录里的 `result.json` / `plan.json` / `helper.log`**，所以设置页的更新历史不受影响。
-- 释放后该回滚点不再计入可回滚能力，`回滚上一版本` 按钮会相应变灰；设置页会在可用时显示「N 天后自动清空回收站」。
+- 释放后该回滚点不再计入可回滚能力，「回滚核心和插件」/「回滚插件」按钮会相应不可用；设置页会在可用时显示「N 天后自动清空回收站」。
 - 升级前就存在、没有 `rollbackCreatedAt` 的旧记录，会在首次运行时打上时间戳并从那时起计时，避免功能上线瞬间就把回滚点清掉。
 - 把 `rollbackTtlDays` 设为 `0` 或负数即关闭回收站，回滚点永久保留。
 
@@ -143,8 +143,8 @@ npm run plugin:install -- --home C:\Temp\dsh-e2e-home --profile test --cli 'C:\�
 |---|---|---|
 | **发布包名** | `dsh-update-core-plugin` | 能（需已发布到 npm，见 [`docs/NPMPUBLISH.md`](docs/NPMPUBLISH.md)） |
 | GitHub release asset | `https://github.com/CJJ18316877669/dsh-update-core/releases/download/v0.3.27/dsh-update-core-plugin-0.3.27.tgz` | 能 |
-| 本地 tarball | `C:\Users\<你>\Downloads\dsh-update-core-plugin-<版本>.tgz` | 能（按 manifest 的 `repository` 定位） |
-| 本地目录 | `C:\Users\<你>\...\dsh-update-core-plugin-<版本>` | 能（同上） |
+| 本地 tarball | `C:\Users\<你>\Downloads\dsh-update-core-plugin-<版本>.tgz` | 不能，需重新安装 |
+| 本地目录 | `C:\Users\<你>\...\dsh-update-core-plugin-<版本>` | 不能，需重新安装 |
 
 **Git 来源安装当前不可用。** 本仓库是 monorepo：根 `package.json` 是库 `dsh-update-core`，不含 `dsh.bundle`，不能作为插件安装；插件在 `plugin/` 子目录。DSH 能**识别** `git+<url>#<40位commit>&path:plugin`（`pinnedGitOrigin` 解析出 `#plugin`），但 **pnpm 不识别 `&path:`**：实测 `dsh plugin add` 该 spec 后安装的是仓库根，profile 里会多出 `dsh-update-core`（库）依赖，并输出 `declares no dsh.bundle — installed as a plain dependency, not a profile layer`。用 Git 来源安装后插件不会被加载，且需要手动清理误装的库依赖。
 
@@ -152,20 +152,20 @@ npm run plugin:install -- --home C:\Temp\dsh-e2e-home --profile test --cli 'C:\�
 
 ### 自我更新
 
-插件安装后能把**自己**纳入更新计划，前提是它知道自己的发布来源。`file:` / `link:` 安装没有发布渠道，因此从 0.3.24 起插件读取自身 manifest 的 `repository` 字段来定位 releases：
+插件安装后能把**自己**纳入更新计划，前提是它知道自己的发布来源。`file:` / `link:` 安装没有发布渠道，因此从 0.3.24 起插件读取自身 manifest 的 `repository` 字段来定位 releases，用它判断「有没有更新的版本」：
 
 - 已声明 `repository.url` 且带 `directory: "plugin"` 时，按该仓库的 release tag 解析可用版本；
 - 解析时读取 `plugin/package.json`（子目录）而非仓库根，否则会因包名不匹配而误判为「没有发布版本」；
-- 更新目标写入 `git+<repo>#<tag>` 形态；裸文件名和库包自身不会被误判为插件。
+- 目标形态取决于来源：Git spec 换成 `git+<repo>#<tag>`（保留 `&path:` 等其余片段参数），release asset 改写为新 tag 下的同名文件；裸文件名和库包自身不会被误判为插件。
 
-对应地，`createPluginPlan` 会把带 `repository` 的 `file:` 依赖送去 GitHub 检查，而不是一律标为 `non-registry-source`。
+对应地，`createPluginPlan` 会把带 `repository` 的 `file:` 依赖送去 GitHub 检查，而不是一律标为 `non-registry-source`。**但本地安装只报告「有更新版本」，不会自动替换**：`file:` / `link:` 的 spec 是文件路径，无法改写成可安装的新版本，计划里标记为 `local-source-manual-update`，需要重新执行一次安装。
 
 ### 开发
 
 要求 Node.js ≥ 20；真实 dsh 当前 release 自身要求 Node.js ≥ 24.9.0，更新器会在下载前按目标包的 `engines.node` 拒绝不满足的宿主。
 
 ```bash
-npm test                         # 200 项，零依赖
+npm test                         # 215 项，零依赖
 npm run ui                       # live 原型，默认仅监听 127.0.0.1 的随机端口
 npm run smoke:registry           # 真实 registry + tarball SRI 冒烟
 node src/cli.mjs demo --scenario success --fast
@@ -183,7 +183,7 @@ node src/cli.mjs status --home <dir>
 | `docs/PLUGIN_ACCEPTANCE.md` | 当前 Desktop 插件的真实核心升级与回滚验收 |
 | `RELEASE.md` | 发布范围、验收门槛、tag 流程与不可发布条件 |
 | `src/` | 零依赖 ESM 实现：编排、Journal、watchdog、ProfileStore、门控、后端、路径/进程/文件系统、i18n、遥测、live server |
-| `test/` | 162 项单元、集成、CLI 契约、故障注入与安全边界用例 |
+| `test/` | 215 项单元、集成、CLI 契约、故障注入与安全边界用例 |
 | `prototype.html` / `preview*.png` | live/离线双模式原型与 6 张由真实页面重拍的 1080×1100 截图 |
 | `scripts/` | 真实 registry 冒烟与 Edge DevTools 截图脚本 |
 | `LICENSE` / `CHANGELOG.md` / `SECURITY.md` / `PRIVACY.md` | MIT 许可、版本记录、安全与隐私说明 |

@@ -7,6 +7,15 @@ import { readJson, writeJson } from './store.mjs';
 import { refreshRunLock, releaseRunLock, touchRunLock } from './run-lock.mjs';
 
 const HELPER = fileURLToPath(new URL('./helper.mjs', import.meta.url));
+/**
+ * Hard ceiling on one helper run.
+ *
+ * A core update downloads an installer and waits for the app to come back; the
+ * helper's own per-command timeouts already bound each step, so this only exists
+ * to guarantee the supervisor regains control when a step hangs in a way its own
+ * timeout could not catch.
+ */
+const HELPER_DEADLINE_MS = 30 * 60_000;
 
 function arg(name, fallback) {
   const index = process.argv.indexOf(`--${name}`);
@@ -49,9 +58,11 @@ function launchHelper(extra = []) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let settled = false;
+    let watchdog = null;
     const finish = (result) => {
       if (settled) return;
       settled = true;
+      if (watchdog) clearTimeout(watchdog);
       appendLog(`[supervisor] helper exited code=${result.code}${result.error ? ` error=${result.error}` : ''}`);
       resolvePromise(result);
     };
@@ -59,6 +70,15 @@ function launchHelper(extra = []) {
     child.stderr?.on('data', (chunk) => appendLog(`[stderr] ${chunk.toString().trimEnd()}`));
     child.once('error', (error) => finish({ code: -1, error: error.message }));
     child.once('close', (code) => finish({ code: code ?? -1 }));
+    // A helper that never exits would leave this supervisor waiting forever, and
+    // its periodic lock heartbeat keeps the run lock fresh, so nothing else could
+    // start either. Bound the wait and take the child down ourselves.
+    watchdog = setTimeout(() => {
+      appendLog('[supervisor] helper exceeded its deadline; terminating it');
+      try { child.kill('SIGKILL'); } catch { /* best effort */ }
+      finish({ code: -1, error: 'helper exceeded its deadline' });
+    }, HELPER_DEADLINE_MS);
+    watchdog.unref?.();
   });
 }
 

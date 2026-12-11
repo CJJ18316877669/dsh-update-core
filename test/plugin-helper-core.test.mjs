@@ -196,3 +196,34 @@ test('helper relaunch: an unrelated live process never counts as our launch', as
     `unexpected reason: ${outcome.reason}`,
   );
 });
+
+test('helper relaunch: the app is never spawned with windowsHide', async () => {
+  // `windowsHide` sets SW_HIDE in STARTUPINFO. For a console child that is what
+  // we want, but the Desktop inherits it and its main window can open hidden,
+  // which reads as "the restart did not bring the app back".
+  const { readFileSync } = await import('node:fs');
+  const helper = readFileSync(new URL('../plugin/lib/helper.mjs', import.meta.url), 'utf8');
+  const supervisor = readFileSync(new URL('../plugin/lib/supervisor.mjs', import.meta.url), 'utf8');
+
+  // The two places that start the Desktop itself. Comments are stripped first:
+  // the fix explains itself in a comment that names the flag it avoids.
+  const stripComments = (text) => text.replace(/\/\/[^\n]*/g, '');
+  const fromHelper = /child = spawn\(exe, \[\], \{([\s\S]*?)\}\)/.exec(helper);
+  const fromSupervisor = /spawn\(exe, \[\], \{([\s\S]*?)\}\)/.exec(supervisor);
+  assert.ok(fromHelper, 'helper app launch not found');
+  assert.ok(fromSupervisor, 'supervisor app launch not found');
+  assert.doesNotMatch(stripComments(fromHelper[1]), /windowsHide/, 'helper must not hide the app window');
+  assert.doesNotMatch(stripComments(fromSupervisor[1]), /windowsHide/, 'supervisor must not hide the app window');
+
+  // Console children may still hide their own windows.
+  assert.match(helper, /windowsHide: true/);
+});
+
+test('helper relaunch: bringing the window forward is best effort, never fatal', async () => {
+  const module = await import('../plugin/lib/helper.mjs');
+  assert.equal(typeof module.bringDesktopToFront, 'function');
+  // No --exe was supplied to this test process, so the helper must decline
+  // immediately instead of running a Win32 call against an unknown target.
+  const activated = await module.bringDesktopToFront(1);
+  assert.equal(activated, false);
+});

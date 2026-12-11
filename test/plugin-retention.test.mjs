@@ -96,7 +96,7 @@ test('recycle bin: a disabled TTL, a missing timestamp or a bad record never rel
   assert.equal(rollbackPointIsExpired(null, { now, appHealthy: true }).reason, 'no-state');
 });
 
-test('recycle bin: an expired point releases its installer and backup but keeps the history', async () => {
+test('recycle bin: an expired point releases its installer but keeps the newest profile backup', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-recycle-'));
   const run = '2026-11-20T03-00-00-000Z';
   const day = 24 * 60 * 60_000;
@@ -118,11 +118,14 @@ test('recycle bin: an expired point releases its installer and backup but keeps 
       rollbackCreatedAt: new Date(now - 10 * day).toISOString(),
     };
 
-    // Healthy and mature: the way back is released.
+    // Healthy and mature: the way back for the CORE is released.
     const released = await pruneUpdateArtifacts(root, { coreState, appHealthy: true, now, rollbackTtlDays: 3 });
     assert.equal(released.rollbackPoint.released, true);
     assert.equal(existsSync(join(dir, 'rollback-installer.exe')), false);
-    assert.equal(existsSync(join(dir, 'profile-backup')), false);
+    // The profile backup is a separate rollback point that every run refreshes.
+    // Deleting it here is what used to break "roll back the plugins" as soon as
+    // the core point aged out, even though the profile had nothing to do with it.
+    assert.equal(existsSync(join(dir, 'profile-backup', 'package.json')), true);
     // History survives, so the run stays visible in the settings page.
     assert.equal(existsSync(join(dir, 'result.json')), true);
     assert.equal(existsSync(join(dir, 'plan.json')), true);
@@ -191,6 +194,46 @@ test('recycle bin: a young or unconfirmed rollback point keeps everything', asyn
     assert.equal(unconfirmed.rollbackPoint.reason, 'app-not-confirmed-healthy');
     assert.equal(existsSync(join(dir, 'rollback-installer.exe')), true);
     assert.equal(existsSync(join(dir, 'profile-backup', 'package.json')), true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('recycle bin: core expiry never takes the current profile rollback with it', async () => {
+  // Two runs: the newest holds the profile rollback point, the older one is
+  // history. With the core point expired, the newest backup must survive or
+  // "roll back the plugins" stops working for a reason unrelated to the core.
+  const root = await mkdtemp(join(tmpdir(), 'dsh-recycle-profile-'));
+  const older = '2026-11-20T03-00-00-000Z';
+  const newest = '2026-11-25T03-00-00-000Z';
+  const day = 24 * 60 * 60_000;
+  const now = Date.UTC(2026, 11, 7, 12, 0, 0);
+  try {
+    for (const run of [older, newest]) {
+      const dir = join(root, run);
+      await mkdir(join(dir, 'profile-backup'), { recursive: true });
+      await writeFile(join(dir, 'rollback-installer.exe'), 'rollback');
+      await writeFile(join(dir, 'profile-backup', 'package.json'), '{}');
+      await writeFile(join(dir, 'result.json'), JSON.stringify({ state: 'succeeded', run }));
+    }
+
+    const coreState = {
+      lastRun: newest,
+      rollbackInstaller: join(root, older, 'rollback-installer.exe'),
+      rollbackPackage: join(root, newest, 'profile-backup', 'package.json'),
+      profileBackup: join(root, newest, 'profile-backup'),
+      rollbackCreatedAt: new Date(now - 10 * day).toISOString(),
+    };
+
+    const released = await pruneUpdateArtifacts(root, { coreState, appHealthy: true, now, rollbackTtlDays: 3 });
+    assert.equal(released.rollbackPoint.released, true);
+    // The newest profile backup is the live profile rollback point.
+    assert.equal(existsSync(join(root, newest, 'profile-backup', 'package.json')), true);
+    // The older run's backup is history and is reclaimed.
+    assert.equal(existsSync(join(root, older, 'profile-backup')), false);
+    // Every expired installer goes, newest included.
+    assert.equal(existsSync(join(root, newest, 'rollback-installer.exe')), false);
+    assert.equal(existsSync(join(root, older, 'rollback-installer.exe')), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

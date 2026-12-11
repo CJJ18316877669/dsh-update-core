@@ -1143,6 +1143,13 @@ export async function apply(ctx, config = {}) {
           ...report,
           updatedAt: new Date().toISOString(),
         });
+
+        // Once the core point has been released, clear the installer path that
+        // now names a deleted file. Only the core fields: the profile backup is
+        // refreshed by every run and stays valid for its own rollback.
+        if (report.rollbackPoint?.released === true && coreState?.rollbackInstaller) {
+          await writeCoreState(paths, { ...coreState, rollbackInstaller: null }).catch(() => {});
+        }
       } catch {
         // Cleanup is best-effort and must never block plugin startup.
       }

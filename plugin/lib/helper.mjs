@@ -203,7 +203,10 @@ async function launchDesktop(logPath = '') {
     child = spawn(exe, [], {
       detached: true,
       stdio: fd === null ? 'ignore' : ['ignore', fd, fd],
-      windowsHide: true,
+      // Deliberately NOT `windowsHide`: that flag sets SW_HIDE in STARTUPINFO,
+      // and the relaunched Desktop can inherit it so its main window opens
+      // hidden or never activates. Console children (taskkill, powershell) still
+      // hide their own windows; this one is the app the user must see.
       env,
     });
   } finally {
@@ -425,6 +428,49 @@ async function waitDesktopRunning(launchedAt, timeoutMs = 30_000, expectedPid = 
   };
 }
 
+/**
+ * Ask Windows to show and activate the relaunched Desktop's main window.
+ *
+ * A process started by a background helper has no foreground rights, so Windows
+ * creates its window behind whatever is currently active. `ShowWindowAsync`
+ * restores it if it was minimised or hidden, and `SetForegroundWindow` brings it
+ * forward — otherwise the update looks like it "did not reopen the app" and the
+ * user clicks the icon again, which only hands off to the single instance.
+ *
+ * Best effort: a host that forbids the Win32 call (constrained language, another
+ * desktop session) must not turn a successful update into a failure.
+ *
+ * @param {number} [attempts] How many times to try.
+ * @returns {Promise<boolean>} Whether a window was activated.
+ */
+async function bringDesktopToFront(attempts = 3) {
+  if (process.platform !== 'win32') return false;
+  if (typeof exe !== 'string' || exe.trim() === '') return false;
+  const escaped = exe.replace(/'/g, "''");
+  const script = [
+    `$target=[IO.Path]::GetFullPath('${escaped}')`,
+    // Only the window owner has a non-zero handle; helper processes do not.
+    '$owners=@(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })',
+    '$match=@($owners | Where-Object { try { [IO.Path]::GetFullPath($_.Path) -ieq $target } catch { $false } })',
+    'if($match.Count -eq 0){ exit 3 }',
+    '$h=$match[0].MainWindowHandle',
+    "$sig='[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport(\"user32.dll\")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);'",
+    'try { Add-Type -MemberDefinition $sig -Name DshFg -Namespace Dsh -ErrorAction Stop | Out-Null } catch { }',
+    // SW_RESTORE = 9: un-minimise and show without changing the size.
+    'try { [Dsh.DshFg]::ShowWindowAsync($h, 9) | Out-Null; [Dsh.DshFg]::SetForegroundWindow($h) | Out-Null } catch { exit 2 }',
+    'exit 0',
+  ].join('; ');
+
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      timeoutMs: 15_000,
+    });
+    if (result.code === 0) return true;
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 800));
+  }
+  return false;
+}
+
 async function launchAndVerify() {
   // NSIS may auto-start the installed app before returning. A second start
   // cannot produce a fresh heartbeat because the desktop is single-instance,
@@ -451,6 +497,10 @@ async function launchAndVerify() {
   }
   const heartbeat = await waitHeartbeat(launchedAt);
   if (!heartbeat.ok) return { ...heartbeat, logPath };
+  // The window exists once the app has written its settled heartbeat, so activate
+  // it here rather than after the startup-log watch: that watch can take tens of
+  // seconds, and until then the app sits behind whatever the user was looking at.
+  const foreground = await bringDesktopToFront();
   if (logPath) {
     const failures = await watchStartupLog(logPath);
     if (failures.length > 0) {
@@ -475,7 +525,17 @@ async function launchAndVerify() {
       logPath,
     };
   }
-  return { ...heartbeat, startupLog: logPath ? 'ok' : 'unavailable', pids: alive.pids };
+  // The app is up; put its window in front. Without this the relaunched Desktop
+  // opens behind whatever the user was looking at, which reads as "the restart
+  // did not bring the app back". Retried once more here in case the window was
+  // still being created when the first attempt ran.
+  const activated = foreground || await bringDesktopToFront(2);
+  return {
+    ...heartbeat,
+    startupLog: logPath ? 'ok' : 'unavailable',
+    pids: alive.pids,
+    foreground: activated,
+  };
 }
 
 async function pnpmInstall(options = {}) {
@@ -886,7 +946,12 @@ if (isMain) {
     const detail = error instanceof Error ? error.message : String(error);
     await failWithRollback('helper 异常', detail).catch(async () => {
       await save({ state: 'failed', message: detail, appHealthy: false }).catch(() => {});
-      if (exe) launchDesktop().catch(() => {});
+      if (exe) {
+        // Last-resort relaunch: the update could not recover, but leaving the user
+        // with no window at all is worse than an un-updated app.
+        await launchDesktop().catch(() => {});
+        await bringDesktopToFront().catch(() => {});
+      }
     });
     process.exitCode = 1;
   });
@@ -894,6 +959,7 @@ if (isMain) {
 
 export {
   backupProfileFiles,
+  bringDesktopToFront,
   closeDesktop,
   failWithRollback,
   launchAndVerify,

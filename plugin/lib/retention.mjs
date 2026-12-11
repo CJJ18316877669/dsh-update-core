@@ -141,7 +141,7 @@ export async function pruneUpdateArtifacts(updatesDir, options = {}) {
       .filter(Boolean),
   );
 
-  const preservedBackupDir = coreState?.profileBackup
+  const preservedBackupDirFromState = coreState?.profileBackup
     ? resolve(coreState.profileBackup)
     : null;
   const entries = await readdir(root, { withFileTypes: true });
@@ -150,6 +150,14 @@ export async function pruneUpdateArtifacts(updatesDir, options = {}) {
     .map((entry) => entry.name)
     .sort()
     .reverse();
+
+  // The profile backup is a separate rollback point from the core installer: every
+  // run refreshes it, and it is what "roll back the plugins" restores. Letting the
+  // core TTL null the state used to delete *every* profile backup, including the
+  // newest one, so a plugin rollback stopped working the moment the core point
+  // expired even though it had nothing to do with the core.
+  const preservedBackupDir = preservedBackupDirFromState
+    ?? (runs.length > 0 ? resolve(root, runs[0], 'profile-backup') : null);
 
   for (let index = 0; index < runs.length; index += 1) {
     const run = runs[index];

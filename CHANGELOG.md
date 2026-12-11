@@ -2,6 +2,40 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.31] - 2026-12-11
+
+### Fixed — the relaunched window stayed behind other applications
+
+- The relaunch spawned the Desktop with `windowsHide: true`. That flag sets
+  `SW_HIDE` in `STARTUPINFO`, and the relaunched app can inherit it so its main
+  window opens hidden or never activates. The app launch no longer sets it;
+  console children (`taskkill`, `powershell`, pnpm) still hide their own windows.
+- A process started by the background helper or supervisor has no foreground
+  rights, so Windows opened its window behind whatever was active. Both paths now
+  call `ShowWindowAsync(SW_RESTORE)` + `SetForegroundWindow` on the app's window
+  once it has settled. Best effort: a host that refuses the call does not fail an
+  otherwise successful update. The activation is attempted as soon as the settled
+  heartbeat arrives, not after the startup-log watch, which can take tens of
+  seconds during which the window sat in the background.
+
+### Fixed — core expiry destroyed the plugin rollback point
+
+- When a core rollback point matured, the cleanup set its state to null, which
+  also stopped preserving `profile-backup`. Every profile backup was then deleted,
+  including the newest one — the live rollback point for "roll back the plugins" —
+  so that action broke for a reason unrelated to the core. The newest run's
+  profile backup is now always preserved (it is ~126 KB of profile config), while
+  every expired installer is still reclaimed.
+- `core-state.json` kept a `rollbackInstaller` path naming the deleted file after
+  a release. The released field is now cleared so the state file does not describe
+  a rollback point that no longer exists.
+
+### Tests
+
+- Added coverage for the app launch never using `windowsHide`, foreground
+  activation degrading safely, and core expiry keeping the current profile
+  backup; **218/218** pass.
+
 ## [0.3.30] - 2026-12-09
 
 A full source audit. Every item below was reproduced against the shipped code

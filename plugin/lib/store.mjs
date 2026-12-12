@@ -3,9 +3,22 @@ import { mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises
 import { dirname, join } from 'node:path';
 
 async function readJson(file, fallback) {
+  let text;
   try {
-    return JSON.parse(await readFile(file, 'utf8'));
+    text = await readFile(file, 'utf8');
+  } catch (error) {
+    // Only "no file yet" is a normal empty state. A permission or IO error is a
+    // real problem the caller should see, not a licence to overwrite the file.
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return fallback;
+    throw error;
+  }
+  try {
+    return JSON.parse(text);
   } catch {
+    // A truncated file is not "empty": returning the fallback would let the next
+    // write replace it and lose whatever was recoverable. Keep a copy first.
+    const salvage = `${file}.corrupt-${Date.now()}`;
+    await rename(file, salvage).catch(() => {});
     return fallback;
   }
 }
@@ -49,16 +62,30 @@ export async function readIgnored(paths) {
   return new Map(Object.entries(versions).filter(([, version]) => typeof version === 'string'));
 }
 
+/**
+ * Serialises read-modify-write cycles on ignored.json.
+ *
+ * Two concurrent toggles each read the same map, then each write it back with
+ * only their own change, so one of the two records is silently lost.
+ */
+let ignoredChain = Promise.resolve();
+
 export async function setIgnored(paths, name, version) {
-  const ignored = await readIgnored(paths);
-  if (version === null) ignored.delete(name);
-  else ignored.set(name, version);
-  await writeJson(join(stateDir(paths), 'ignored.json'), {
-    schema: 1,
-    versions: Object.fromEntries(ignored),
-    updatedAt: new Date().toISOString(),
+  const run = ignoredChain.then(async () => {
+    const ignored = await readIgnored(paths);
+    if (version === null) ignored.delete(name);
+    else ignored.set(name, version);
+    await writeJson(join(stateDir(paths), 'ignored.json'), {
+      schema: 1,
+      versions: Object.fromEntries(ignored),
+      updatedAt: new Date().toISOString(),
+    });
+    return ignored;
   });
-  return ignored;
+  // Keep the chain alive whatever this operation's outcome was, so one failed
+  // toggle does not block every later one.
+  ignoredChain = run.then(() => {}, () => {});
+  return run;
 }
 
 export async function readCoreState(paths) {
@@ -68,9 +95,12 @@ export async function readCoreState(paths) {
 }
 
 export async function writeCoreState(paths, state) {
+  // `schema` goes last: spreading `state` after it let a caller override the
+  // version (or erase it with undefined), and a record whose schema is not 1 is
+  // read back as null — the state would be written and then be unreadable.
   await writeJson(join(stateDir(paths), 'core-state.json'), {
-    schema: 1,
     ...state,
+    schema: 1,
     updatedAt: new Date().toISOString(),
   });
 }

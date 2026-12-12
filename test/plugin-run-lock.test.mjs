@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -141,8 +142,67 @@ test('run lock: releasing never deletes a lock it cannot attribute', async () =>
     await writeFile(lock, '');
     assert.equal(await releaseRunLock(lock, 'some-run'), false);
     assert.equal((await readRunLock(lock)).owner, null);
-    // A caller that names no run may still clear it outright.
-    assert.equal(await releaseRunLock(lock), true);
+    // A caller that names no run must not clear it either: an unconditional
+    // unlink would delete whichever lock is present, including another run's.
+    assert.equal(await releaseRunLock(lock), false);
+    assert.equal(existsSync(lock), true, 'the lock must still be on disk');
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('run lock: a concurrent reclaim never lets two acquirers both win', async () => {
+  // Both may judge the same stale lock reclaimable. The removal is a rename, which
+  // is atomic, so only one can claim it; the other must retry instead of deleting
+  // the lock its peer just created.
+  const home = await mkdtemp(join(tmpdir(), 'dsh-run-lock-race-'));
+  const lock = join(home, 'update.lock');
+  try {
+    await writeFile(lock, JSON.stringify({ run: 'dead-run', pid: 999999 }));
+    const old = new Date(Date.now() - 3 * 60 * 60_000);
+    await utimes(lock, old, old);
+
+    const results = await Promise.all(
+      ['A', 'B', 'C', 'D'].map((tag) => acquireRunLock(lock, `${tag}-run`)),
+    );
+    const winners = results.filter((result) => result.ok);
+    assert.equal(winners.length, 1, 'exactly one acquirer may hold the lock');
+    // The winner's record must be the one on disk.
+    const owner = JSON.parse(await readFile(lock, 'utf8'));
+    assert.ok(results.some((r) => r.ok && r.ok === true));
+    assert.match(owner.run, /^[ABCD]-run$/);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('run lock: a live owner past the TTL is not stolen', async () => {
+  // A slow install can outlive the TTL. Stealing the lock mid-install would run
+  // two updates against the same profile.
+  const home = await mkdtemp(join(tmpdir(), 'dsh-run-lock-live-'));
+  const lock = join(home, 'update.lock');
+  try {
+    await writeFile(lock, JSON.stringify({ run: 'live-run', pid: process.pid }));
+    const old = new Date(Date.now() - 3 * 60 * 60_000);
+    await utimes(lock, old, old);
+    const next = await acquireRunLock(lock, 'second-run');
+    assert.equal(next.ok, false, 'a provably live owner keeps its lock whatever its age');
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('run lock: a string pid is still recognised as alive', async () => {
+  // A hand-edited or older-writer lock records the pid as a string. Treating that
+  // as unattributable marked a live owner orphaned and let the lock be stolen.
+  const home = await mkdtemp(join(tmpdir(), 'dsh-run-lock-strpid-'));
+  const lock = join(home, 'update.lock');
+  try {
+    await writeFile(lock, JSON.stringify({ run: 'string-pid-run', pid: String(process.pid) }));
+    const observed = await readRunLock(lock);
+    assert.equal(observed.ownerAlive, true);
+    assert.equal(observed.active, true);
+    assert.equal(observed.orphaned, false);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

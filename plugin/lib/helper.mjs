@@ -406,11 +406,17 @@ async function waitDesktopRunning(launchedAt, timeoutMs = 30_000, expectedPid = 
       if (expectedPid === undefined) {
         if (listing.pids.length > 0) return { ok: true, pids: listing.pids };
       } else if (listing.pids.includes(expectedPid)) {
-        return { ok: true, pids: listing.pids };
+        return { ok: true, pids: listing.pids, adopted: false };
+      } else if (listing.pids.length > 0) {
+        // Our child handed off and exited, but the executable IS running. This is
+        // the single-instance case: either NSIS auto-started the app before our
+        // spawn, or another instance already owned the lock. The app being up is
+        // what the caller needs, so accept it — requiring our own pid here turned
+        // a successful install into a rollback, which is far worse than the
+        // ambiguity it was meant to remove.
+        return { ok: true, pids: listing.pids, adopted: true };
       } else {
-        // The process we spawned is no longer alive. A fresh instance cannot
-        // appear later, so stop waiting and report the real cause instead of
-        // burning the whole timeout.
+        // Nothing of this executable is alive: the launch really did die.
         vanished = true;
         break;
       }
@@ -420,11 +426,9 @@ async function waitDesktopRunning(launchedAt, timeoutMs = 30_000, expectedPid = 
   }
   return {
     ok: false,
-    reason: !listing.ok
-      ? `cannot list processes: ${listing.error || 'unknown error'}`
-      : vanished
-        ? 'launch-exited-immediately'
-        : 'launch-exited-immediately',
+    reason: listing.ok
+      ? 'launch-exited-immediately'
+      : `cannot list processes: ${listing.error || 'unknown error'}`,
   };
 }
 
@@ -489,12 +493,13 @@ async function launchAndVerify() {
   if (!running.ok) {
     return {
       ok: false,
-      reason: running.reason === 'launch-exited-immediately'
-        ? '重新启动的 Desktop 立即退出（可能被同一可执行文件的其他实例接管）'
-        : `无法确认 Desktop 已启动：${running.reason}`,
+      reason: `无法确认 Desktop 已启动：${running.reason}`,
       logPath,
     };
   }
+  // An adopted process is one we did not spawn — the single-instance handoff. Its
+  // heartbeat is written under our app directory either way, so the checks below
+  // still apply; only the "we own this pid" guarantee is relaxed.
   const heartbeat = await waitHeartbeat(launchedAt);
   if (!heartbeat.ok) return { ...heartbeat, logPath };
   // The window exists once the app has written its settled heartbeat, so activate

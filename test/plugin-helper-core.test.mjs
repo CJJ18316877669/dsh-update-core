@@ -181,20 +181,25 @@ test('helper close: the forced pass never kills the tree hosting the update', as
   assert.equal(args.some((value) => value.startsWith('-')), false);
 });
 
-test('helper relaunch: an unrelated live process never counts as our launch', async () => {
-  // The Desktop is single-instance, so a leftover or NSIS-started instance can be
-  // alive while the process we spawned has already exited. Reporting success on
-  // "some process exists" is exactly the false-positive that was fixed once
-  // already, so the pid we launched is now required.
+test('helper relaunch: a stale expected pid is not required when the app is up', async () => {
+  // The single-instance handoff means the process we spawned can exit while the
+  // app is running under a different pid (NSIS auto-start, or another instance
+  // already owned the lock). Treating that as failure rolled back an install that
+  // had worked, which is worse than the ambiguity the pid check was removing.
   const module = await import('../plugin/lib/helper.mjs');
-  // A pid that cannot belong to the Desktop (and is certainly not the one we
-  // "launched") must never satisfy the wait.
   const outcome = await module.waitDesktopRunning(Date.now(), 0, 4_000_000);
-  assert.equal(outcome.ok, false);
-  assert.ok(
-    outcome.reason === 'launch-exited-immediately' || /cannot list processes/.test(outcome.reason),
-    `unexpected reason: ${outcome.reason}`,
-  );
+  if (outcome.ok === true) {
+    // A Desktop happens to be running in this environment, so the wait adopted it.
+    assert.equal(outcome.adopted, true, 'an adopted instance must say so');
+    assert.ok(outcome.pids.length > 0);
+    assert.equal(outcome.pids.includes(4_000_000), false, 'the pid we never launched is absent');
+  } else {
+    // No Desktop at all: the launch really did die and the reason must say that.
+    assert.ok(
+      outcome.reason === 'launch-exited-immediately' || /cannot list processes/.test(outcome.reason),
+      `unexpected reason: ${outcome.reason}`,
+    );
+  }
 });
 
 test('helper relaunch: the app is never spawned with windowsHide', async () => {

@@ -328,7 +328,11 @@ function safePackageName(value) {
  */
 function rollbackCapabilities(coreState, ttlDays) {
   const configured = Number.isFinite(Number(ttlDays)) ? Number(ttlDays) : DEFAULT_ROLLBACK_TTL_DAYS;
-  const expired = rollbackPointIsExpired(coreState, { ttlDays: configured });
+  // This runs inside the serving process, so the app IS healthy: that is the
+  // evidence the expiry rule asks for. Omitting it made `expired` always false
+  // here, so the page never showed "the point has been released" even after the
+  // files were gone.
+  const expired = rollbackPointIsExpired(coreState, { ttlDays: configured, appHealthy: true });
   // An expired point was released from the recycle bin: its files are gone, so
   // it must not be offered as a way back even if another run rewrote the paths.
   const core = !expired.expired && Boolean(
@@ -358,8 +362,13 @@ function rollbackCapabilities(coreState, ttlDays) {
  *   recycle bin so points are kept forever.
  */
 function rollbackTtlDays(config) {
-  const raw = Number(config.rollbackTtlDays);
-  return Number.isFinite(raw) ? raw : DEFAULT_ROLLBACK_TTL_DAYS;
+  const raw = config?.rollbackTtlDays;
+  // `Number(null)` and `Number('')` are 0, and 0 means "keep the point forever",
+  // so an unset value in a generated config would silently disable the recycle
+  // bin. Only an explicit number (including a negative one) counts.
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_ROLLBACK_TTL_DAYS;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : DEFAULT_ROLLBACK_TTL_DAYS;
 }
 
 export function mountRoutes(webServer, config = {}) {

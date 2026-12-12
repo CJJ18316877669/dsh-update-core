@@ -2,6 +2,91 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.32] - 2026-12-12
+
+Second audit pass, focused on concurrency and state integrity. Each item was
+reproduced before being fixed.
+
+### Fixed — two updates could run at once
+
+- Reclaiming a stale lock used an unconditional `unlink`. Two acquirers that both
+  judged the same lock reclaimable could each delete the other's freshly created
+  lock and both report success, running two updates against one profile. Removal
+  is now a `rename` (atomic), so exactly one contender wins and the other retries.
+- A lock whose owner is provably alive is no longer stolen just because it is older
+  than the TTL. A slow install can outlive three minutes, and taking the lock
+  mid-install is worse than waiting.
+- A pid recorded as a string — hand-edited lock, or an older writer — is now read
+  as a pid instead of being treated as unattributable, which had marked a live
+  owner's lock orphaned.
+- `releaseRunLock()` without a run id deleted whichever lock was present. It now
+  refuses unless the caller names a run that matches the recorded owner.
+- `open(..., 'wx')` returning `EPERM`/`EBUSY` (Windows, while a lock is being
+  deleted) crashed the updater instead of counting as contention.
+- A lock file holding `..` as its run name made `hasTerminalResult()` read a
+  `result.json` outside the updates directory.
+
+### Fixed — state could be written and then unreadable
+
+- `writeCoreState()` spread the caller's fields after `schema: 1`, so `{schema: 7}`
+  — or `{schema: undefined}`, which JSON drops — produced a record
+  `readCoreState()` rejects. The constant now comes last.
+- Concurrent ignore toggles performed overlapping read-modify-write cycles and
+  silently lost records (six concurrent writes left one entry). They are serialised
+  now, and a failed toggle no longer blocks later ones.
+- `readJson()` swallowed every error, so a truncated file was reported as "empty"
+  and then overwritten by the next write. A missed file is still "empty", but a
+  corrupt one is set aside as `<name>.corrupt-<ts>` first, and a permission or IO
+  error now surfaces instead of authorising an overwrite.
+
+### Fixed — the recycle bin could destroy rollback points
+
+- A **dry run** reported `released: true` while deleting nothing. The caller clears
+  `rollbackInstaller` on that signal, so `pruneOldArtifacts: false` — the setting
+  documented as "just report first" — permanently disabled the core rollback while
+  leaving the 280 MB installer on disk. `released` now also requires a real run.
+- When the core point expired, the preserved profile backup fell back to "newest
+  run". The newest run is often a hot update or a rollback, neither of which writes
+  a `profile-backup`, so the fallback protected an empty directory and deleted the
+  backup `core-state.json` actually references — the only restore point for "roll
+  back the plugins". It now resolves from the original state and verifies the file
+  exists before falling back.
+- `confined()` let paths outside the updates root through: `path.relative` returns
+  an **absolute** path across drives and for UNC shares, so a `D:\payload` entry in
+  the (user-editable) state file was deleted as if it were inside the root.
+- `rollbackTtlDays: null` or `''` became `0` through `Number()`, and 0 means "keep
+  forever" — an unset value silently disabled the recycle bin.
+- The status API asked for expiry without passing `appHealthy`, so `coreExpired`
+  was always false there and the page never showed that a point had been released.
+
+### Fixed — partial results were reported as whole ones
+
+- A hot run with a non-hot item reported `ok: true` for packages it never
+  installed. It now reports `partial`, lists what did change, and names what still
+  needs the restarting transport; the caller already handles the deferred set.
+- A failed post-update verification reported `updated: []`, erasing the packages
+  that really had been replaced on disk.
+- A non-array `names` field widened to "update every pending plugin" instead of
+  being refused; selection also read only `to`, so an item carrying just `version`
+  was unselectable.
+- `SerialJsonWriter.flush()` consumed the stored error, so a second concurrent
+  flush reported success for a write that never landed; a throwing `onError` also
+  poisoned the queue and silently skipped every later write.
+
+### Fixed — the relaunch is accepted when the app is up under another pid
+
+- Requiring our own pid rejected the single-instance handoff (NSIS auto-start, or
+  another instance already holding the lock) as "launch exited immediately" and
+  rolled back an install that had worked. The wait now accepts a live instance of
+  the same executable and records `adopted: true`.
+
+### Tests
+
+- Added coverage for lock reclamation races, live-owner protection, string pids,
+  release attribution, serialised ignore toggles, schema-immune state writes,
+  corrupt-file salvage, dry-run reporting, profile-backup preservation, out-of-root
+  deletion, and writer error propagation; **233/233** pass.
+
 ## [0.3.31] - 2026-12-11
 
 ### Fixed — the relaunched window stayed behind other applications

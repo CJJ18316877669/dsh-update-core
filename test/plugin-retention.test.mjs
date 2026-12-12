@@ -238,3 +238,104 @@ test('recycle bin: core expiry never takes the current profile rollback with it'
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('recycle bin: a dry run never claims the point was released', async () => {
+  // The caller clears `rollbackInstaller` on the released signal. A dry run
+  // deletes nothing, so reporting released there leaves a rollback point whose
+  // files are still on disk but whose state says it is gone.
+  const root = await mkdtemp(join(tmpdir(), 'dsh-recycle-dry-'));
+  const run = '2026-11-20T03-00-00-000Z';
+  const day = 24 * 60 * 60_000;
+  const now = Date.UTC(2026, 11, 7, 12, 0, 0);
+  try {
+    const dir = join(root, run);
+    await mkdir(join(dir, 'profile-backup'), { recursive: true });
+    await writeFile(join(dir, 'rollback-installer.exe'), 'rollback');
+    await writeFile(join(dir, 'profile-backup', 'package.json'), '{}');
+    await writeFile(join(dir, 'result.json'), JSON.stringify({ state: 'succeeded', run }));
+
+    const out = await pruneUpdateArtifacts(root, {
+      coreState: {
+        lastRun: run,
+        rollbackInstaller: join(dir, 'rollback-installer.exe'),
+        profileBackup: join(dir, 'profile-backup'),
+        rollbackCreatedAt: new Date(now - 10 * day).toISOString(),
+      },
+      appHealthy: true, now, rollbackTtlDays: 3, dryRun: true,
+    });
+    assert.equal(out.rollbackPoint.released, false, 'a dry run deletes nothing, so nothing was released');
+    assert.equal(out.rollbackPoint.expired, true, 'the expiry itself is still reported');
+    assert.equal(existsSync(join(dir, 'rollback-installer.exe')), true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('recycle bin: the referenced profile backup survives when the newest run has none', async () => {
+  // The newest run is often a hot update or a rollback, neither of which writes a
+  // profile-backup. Falling back to "newest run" therefore protected an empty
+  // directory and deleted the backup that core-state.json actually references —
+  // the only restore point for "roll back the plugins".
+  const root = await mkdtemp(join(tmpdir(), 'dsh-recycle-ref-'));
+  const withBackup = '2026-11-20T03-00-00-000Z';
+  const hotRun = '2026-12-07T09-00-00-000Z';
+  const day = 24 * 60 * 60_000;
+  const now = Date.UTC(2026, 11, 7, 12, 0, 0);
+  try {
+    const a = join(root, withBackup);
+    await mkdir(join(a, 'profile-backup'), { recursive: true });
+    await writeFile(join(a, 'profile-backup', 'package.json'), '{}');
+    await writeFile(join(a, 'result.json'), JSON.stringify({ state: 'succeeded' }));
+    const b = join(root, hotRun);
+    await mkdir(b, { recursive: true });
+    await writeFile(join(b, 'result.json'), JSON.stringify({ state: 'succeeded' }));
+    await writeFile(join(b, 'plan.json'), '{}');
+
+    await pruneUpdateArtifacts(root, {
+      coreState: {
+        lastRun: withBackup,
+        rollbackInstaller: join(a, 'rollback-installer.exe'),
+        profileBackup: join(a, 'profile-backup'),
+        rollbackCreatedAt: new Date(now - 10 * day).toISOString(),
+      },
+      appHealthy: true, now, rollbackTtlDays: 3,
+    });
+    assert.equal(
+      existsSync(join(a, 'profile-backup', 'package.json')), true,
+      'the profile backup named by the state is the plugin rollback point and must survive',
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('recycle bin: paths outside the updates root are never touched', async () => {
+  // `path.relative` returns an absolute path across drives or for a UNC path, so
+  // a `..`-prefix check alone let such entries through and deleted outside the
+  // root. The state file is user-editable, so this is reachable.
+  const root = await mkdtemp(join(tmpdir(), 'dsh-recycle-outside-'));
+  const outside = await mkdtemp(join(tmpdir(), 'dsh-outside-'));
+  const run = '2026-11-20T03-00-00-000Z';
+  const day = 24 * 60 * 60_000;
+  const now = Date.UTC(2026, 11, 7, 12, 0, 0);
+  try {
+    const victim = join(outside, 'rollback-installer.exe');
+    await writeFile(victim, 'do not delete me');
+    const dir = join(root, run);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'result.json'), JSON.stringify({ state: 'succeeded', run }));
+
+    await pruneUpdateArtifacts(root, {
+      coreState: {
+        lastRun: run,
+        rollbackInstaller: victim,
+        rollbackCreatedAt: new Date(now - 30 * day).toISOString(),
+      },
+      appHealthy: true, now, rollbackTtlDays: 3,
+    });
+    assert.equal(existsSync(victim), true, 'a path outside the root must never be unlinked');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});

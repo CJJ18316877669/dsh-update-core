@@ -174,8 +174,22 @@ export async function verifyReplacement(profileDir, items) {
  *   names that are not a pending update in this plan.
  */
 export function selectPluginUpdates(plan, requested) {
-  const updates = (plan?.items || []).filter((item) => item.action === 'update' && item.to);
-  if (!Array.isArray(requested) || requested.length === 0) {
+  // The target of an update is `to` for a resolved item; some callers only carry
+  // `version`. Reading one field here and the other at install time let a run
+  // install a version the plan never approved.
+  const targetOf = (item) => item?.to ?? item?.version;
+  const updates = (plan?.items || []).filter((item) => item.action === 'update' && targetOf(item));
+  if (requested === undefined) {
+    return { selected: updates, unknown: [] };
+  }
+  // A non-array is a malformed request, not "select everything": silently
+  // widening it would turn a typo into updating every pending plugin.
+  if (!Array.isArray(requested)) {
+    return { selected: [], unknown: [], invalidRequest: true };
+  }
+  if (requested.length === 0) {
+    // An empty list means "every pending update" — that is this endpoint's
+    // documented contract, and the page relies on it for "update all plugins".
     return { selected: updates, unknown: [] };
   }
   const wanted = new Set(requested.filter((name) => typeof name === 'string' && name !== ''));

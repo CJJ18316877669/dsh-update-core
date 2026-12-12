@@ -14,21 +14,31 @@ export class SerialJsonWriter {
   }
 
   write(value) {
-    const snapshot = JSON.parse(JSON.stringify(value));
+    // A snapshot freezes the value so a later mutation cannot change what was
+    // queued. Cloning can throw synchronously (undefined, cycles), which would
+    // escape the promise chain, so it is folded into the queue instead.
+    let snapshot;
+    try {
+      snapshot = JSON.parse(JSON.stringify(value));
+    } catch (error) {
+      this.#lastError = error;
+      return this.#queue;
+    }
     const operation = this.#queue.then(() => this.writeJson(this.file, snapshot));
     this.#queue = operation.catch((error) => {
       this.#lastError = error;
-      this.onError(error);
+      // A failing log sink must never poison the write chain: if onError throws,
+      // every later write would be skipped and state changes would vanish.
+      try { this.onError(error); } catch { /* logging must not break the queue */ }
     });
     return this.#queue;
   }
 
   async flush() {
     await this.#queue;
-    if (this.#lastError) {
-      const error = this.#lastError;
-      this.#lastError = null;
-      throw error;
-    }
+    // The error is kept rather than consumed: two concurrent flushes must both
+    // observe the failure, otherwise one of them reports success for a write that
+    // never landed.
+    if (this.#lastError) throw this.#lastError;
   }
 }

@@ -1,5 +1,6 @@
+import { existsSync } from 'node:fs';
 import { readdir, rm, stat, unlink } from 'node:fs/promises';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { readJson } from './store.mjs';
 import { readRunLock } from './run-lock.mjs';
 
@@ -51,7 +52,12 @@ function confined(root, candidate) {
   const base = resolve(root);
   const target = resolve(candidate);
   const rel = relative(base, target);
-  return !rel.startsWith('..') && rel !== '' ? target : null;
+  // `relative` returns an ABSOLUTE path when the two live on different drives or
+  // one is a UNC share, so a path outside the root does not start with `..` there.
+  // Checking `isAbsolute` is what stops a `D:\payload` entry in the state file
+  // from being deleted as if it were inside the updates directory.
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  return target;
 }
 
 async function removeFile(root, target, removed, planned, dryRun) {
@@ -109,8 +115,9 @@ export async function pruneUpdateArtifacts(updatesDir, options = {}) {
     now: options.now,
     appHealthy: options.appHealthy,
   });
-  // An expired point is no longer treated as a rollback point, so nothing it
-  // references is preserved. Its run directory survives as history.
+  // An expired point is no longer treated as a rollback point, so nothing the
+  // CORE references is preserved. The profile backup is a separate rollback
+  // point that every run refreshes, so it keeps its own source below.
   const coreState = coreExpired.expired ? null : options.coreState || null;
   const removed = [];
   const planned = [];
@@ -141,23 +148,27 @@ export async function pruneUpdateArtifacts(updatesDir, options = {}) {
       .filter(Boolean),
   );
 
-  const preservedBackupDirFromState = coreState?.profileBackup
-    ? resolve(coreState.profileBackup)
+  // The profile backup is a separate rollback point from the core installer: it is
+  // what "roll back the plugins" restores, so the core TTL must not decide its
+  // fate. Read it from the ORIGINAL state (`options.coreState`), not the possibly
+  // nulled one, and only fall back to a run directory when the state names
+  // nothing usable — a newest run is often a hot update or a rollback, neither of
+  // which writes a profile-backup, so guessing by "newest" picked an empty dir and
+  // deleted the real backup.
+  const declaredBackup = options.coreState?.profileBackup
+    ? confined(root, resolve(options.coreState.profileBackup))
     : null;
+  const preservedBackupDir = declaredBackup
+    && existsSync(join(declaredBackup, 'package.json'))
+    ? declaredBackup
+    : (preserveRun ? resolve(root, preserveRun, 'profile-backup') : null);
+
   const entries = await readdir(root, { withFileTypes: true });
   const runs = entries
     .filter((entry) => entry.isDirectory() && RUN_RE.test(entry.name))
     .map((entry) => entry.name)
     .sort()
     .reverse();
-
-  // The profile backup is a separate rollback point from the core installer: every
-  // run refreshes it, and it is what "roll back the plugins" restores. Letting the
-  // core TTL null the state used to delete *every* profile backup, including the
-  // newest one, so a plugin rollback stopped working the moment the core point
-  // expired even though it had nothing to do with the core.
-  const preservedBackupDir = preservedBackupDirFromState
-    ?? (runs.length > 0 ? resolve(root, runs[0], 'profile-backup') : null);
 
   for (let index = 0; index < runs.length; index += 1) {
     const run = runs[index];
@@ -200,7 +211,11 @@ export async function pruneUpdateArtifacts(updatesDir, options = {}) {
     removed,
     planned,
     rollbackPoint: {
-      released: coreExpired.expired === true,
+      // A dry run deletes nothing, so it must not claim the point was released:
+      // the caller clears `rollbackInstaller` on that signal, which would destroy
+      // a rollback point whose files are still on disk.
+      released: coreExpired.expired === true && dryRun !== true,
+      expired: coreExpired.expired === true,
       reason: coreExpired.reason,
       ageDays: coreExpired.ageDays ?? null,
       ttlDays: Number.isFinite(options.rollbackTtlDays)

@@ -13,9 +13,13 @@ async function readOwner(lockPath) {
 }
 
 export function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
+  // A pid recorded as a string (hand-edited lock, an older writer) is still a pid.
+  // Rejecting it made a live owner look unattributable, which marked its lock
+  // orphaned and let a second update steal it.
+  const n = typeof pid === 'string' && pid.trim() !== '' ? Number(pid) : pid;
+  if (!Number.isInteger(n) || n <= 0) return null;
   try {
-    process.kill(pid, 0);
+    process.kill(n, 0);
     return true;
   } catch (error) {
     if (error?.code === 'ESRCH') return false;
@@ -24,7 +28,36 @@ export function isProcessAlive(pid) {
   }
 }
 
+/**
+ * Remove a lock only if we are the one who claimed it.
+ *
+ * `unlink` is unconditional, so two acquirers that both judged the same lock
+ * reclaimable could each delete the other's freshly created lock and both report
+ * success. Renaming is atomic: exactly one contender wins the tombstone, and the
+ * loser gets ENOENT and retries instead of deleting a live lock.
+ *
+ * @param {string} lockPath
+ * @returns {Promise<boolean>} Whether this caller removed the lock.
+ */
+async function claimRemoval(lockPath) {
+  const tomb = `${lockPath}.reclaim.${process.pid}.${randomBytes(6).toString('hex')}`;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(lockPath, tomb);
+      await unlink(tomb).catch(() => {});
+      return true;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return false;
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code) || attempt >= 5) return false;
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
+}
+
 async function hasTerminalResult(lockPath, run) {
+  // The run name is interpolated into a path; a lock file holding `..` would
+  // otherwise read a result.json outside the updates directory.
+  if (typeof run !== 'string' || !/^\d{4}-\d{2}-\d{2}T[\w-]+$/.test(run)) return false;
   try {
     const state = JSON.parse(await readFile(join(dirname(lockPath), run, 'result.json'), 'utf8'));
     return ['succeeded', 'failed', 'rolled-back'].includes(state.state);
@@ -95,16 +128,22 @@ export async function acquireRunLock(lockPath, run, ttlMs = RUN_LOCK_TTL_MS) {
       return { ok: true, path: lockPath, recovered, recoveredOwner };
     } catch (error) {
       if (handle) await handle.close().catch(() => {});
-      if (!error || error.code !== 'EEXIST') throw error;
+      // EPERM/EBUSY show up on Windows while a lock file is being deleted or is
+      // momentarily held by a scanner. They are contention, not a fatal error:
+      // treating them as fatal crashed the updater instead of retrying.
+      if (!error || !['EEXIST', 'EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
       const current = await readRunLock(lockPath, ttlMs);
       const ownerRun = current.owner?.run;
-      const recoverable = current.stale
-        || current.orphaned
+      // A lock whose owner is provably alive is not reclaimable just because it
+      // is older than the TTL: a slow install can outlive it, and stealing the
+      // lock mid-install is worse than waiting. TTL only applies when liveness is
+      // unknown or false.
+      const recoverable = current.orphaned
+        || (current.stale && current.ownerAlive !== true)
         || (ownerRun && await hasTerminalResult(lockPath, ownerRun));
-      if (recoverable) {
+      if (recoverable && await claimRemoval(lockPath)) {
         recovered = true;
         recoveredOwner = current.owner || null;
-        await unlink(lockPath).catch(() => {});
         continue;
       }
       return { ok: false, owner: current.owner, stale: current.stale, orphaned: current.orphaned };
@@ -126,7 +165,11 @@ export async function refreshRunLock(lockPath, run, owner = {}) {
       ...current,
       ...owner,
       run,
-      pid: owner.pid || process.pid,
+      // Normalise so a string pid echoed from the previous owner does not make the
+      // refreshed lock look unattributable — which would let it be stolen.
+      pid: Number.isInteger(Number(owner.pid)) && Number(owner.pid) > 0
+        ? Number(owner.pid)
+        : process.pid,
       role: owner.role || current.role || 'owner',
       updatedAt: new Date().toISOString(),
     }, null, 2)}\n`, 'utf8');
@@ -151,17 +194,11 @@ export async function touchRunLock(lockPath, run) {
 }
 
 export async function releaseRunLock(lockPath, run) {
+  // Releasing requires naming the run. Without one the call cannot attribute the
+  // lock, and an unconditional unlink would delete whatever lock happens to be
+  // there — including another live run's.
+  if (!run) return false;
   const owner = await readOwner(lockPath);
-  if (owner && run && owner.run !== run) return false;
-  // A caller that names its run must not delete a lock it cannot attribute:
-  // an unreadable owner can be another run's lock seen through a transient
-  // error, and deleting it would let a second update start alongside the first.
-  // The TTL reclaims such a lock instead.
-  if (!owner && run) return false;
-  try {
-    await unlink(lockPath);
-    return true;
-  } catch {
-    return false;
-  }
+  if (!owner || owner.run !== run) return false;
+  return claimRemoval(lockPath);
 }

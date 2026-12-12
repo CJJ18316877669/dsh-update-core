@@ -36,11 +36,18 @@ export async function runPluginUpdate(options) {
     };
   }
 
-  const inPlace = options.manager === undefined ? [] : items.filter(canReplaceInPlace);
-  const needsRestart = items.filter((item) => !canReplaceInPlace(item));
+  // Only `update` items belong here: a `keep`/`skip`/`blocked` row is not a
+  // package to install, and "cannot replace in place" means "needs the restarting
+  // helper", not "is any item that failed the in-place test".
+  const updates = items.filter((item) => item.action === undefined || item.action === 'update');
+  const manager = options.manager ?? null;
+  const canUseManager = manager !== null && typeof manager.updateBundle === 'function';
 
-  if (inPlace.length > 0 && options.manager !== undefined) {
-    const replaced = await replaceInPlace(options.manager, inPlace, {
+  const inPlace = canUseManager ? updates.filter(canReplaceInPlace) : [];
+  const needsRestart = updates.filter((item) => !canReplaceInPlace(item));
+
+  if (inPlace.length > 0) {
+    const replaced = await replaceInPlace(manager, inPlace, {
       requestId: options.requestId,
       onStep: options.onStep,
     });
@@ -48,8 +55,11 @@ export async function runPluginUpdate(options) {
       return {
         ok: false,
         mode: replaced.restartRequired ? 'restart-required' : 'failed',
+        // Whatever was already swapped stays reported: the disk changed, and a
+        // caller told "nothing happened" would retry against a moved target.
         updated: replaced.updated,
         failed: replaced.failed,
+        restartRequired: (replaced.restartRequired || needsRestart).map((item) => item.name),
         detail: replaced.detail,
       };
     }
@@ -58,18 +68,24 @@ export async function runPluginUpdate(options) {
       return {
         ok: false,
         mode: 'failed',
-        updated: [],
+        // Same reason as above: these packages WERE replaced, so the list must
+        // survive a verification failure.
+        updated: replaced.updated,
         detail: `更新后版本校验失败：${failures.join('；')}`,
       };
     }
     if (needsRestart.length > 0) {
+      const names = needsRestart.map((item) => item.name);
+      // A hot run never starts the restarting helper on its own: the caller owns
+      // that decision and reports the deferred packages itself. What this run must
+      // not do is claim success for packages it did not install, so the outcome is
+      // reported as a partial success and the names travel back with it.
       return {
-        ok: true,
-        mode: 'hot',
+        ok: false,
+        mode: 'partial',
         updated: replaced.updated,
-        partial: true,
-        restartRequired: needsRestart.map((item) => item.name),
-        detail: `已更新 ${replaced.updated.length} 个插件；${needsRestart.map((item) => item.name).join('、')} 需要重启才能生效`,
+        restartRequired: names,
+        detail: `已热更新 ${replaced.updated.length} 个插件；${names.join('、')} 需要重启才能生效，请用「一键更新并重启」`,
       };
     }
     return {
@@ -88,7 +104,8 @@ export async function runPluginUpdate(options) {
       detail: '当前运行环境无法独立更新这些插件（需要重启或缺少 Plugin Manager）',
     };
   }
-  const restarted = await options.restart(items);
+  const targets = needsRestart.length > 0 ? needsRestart : updates;
+  const restarted = await options.restart(targets);
   if (!restarted?.started) {
     return {
       ok: false,

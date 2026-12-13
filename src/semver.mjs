@@ -65,12 +65,20 @@ export function compare(a, b) {
     const bi = vb.prerelease[i];
     if (ai === undefined) return -1;
     if (bi === undefined) return 1;
-    if (ai === bi) continue;
+    // Identifiers can be numbers or strings depending on which side built the
+    // version (a parsed "0" is a string, a synthesized bound may hold 0). Compare
+    // by numeric value when both are numeric; returning early on `ai === bi` or on
+    // an equality that slips past it produced -1 for two equal identifiers.
     const an = /^\d+$/.test(ai);
     const bn = /^\d+$/.test(bi);
-    if (an && bn) return Number(ai) > Number(bi) ? 1 : -1;
+    if (an && bn) {
+      const na = Number(ai);
+      const nb = Number(bi);
+      if (na !== nb) return na > nb ? 1 : -1;
+      continue;
+    }
     if (an !== bn) return an ? -1 : 1;
-    return ai > bi ? 1 : -1;
+    if (ai !== bi) return ai > bi ? 1 : -1;
   }
   return 0;
 }
@@ -128,11 +136,29 @@ function partial(input) {
 }
 
 /**
+ * The exclusive upper bound a range expands to.
+ *
+ * `-0` is not decoration: `^0.2.0` means "below 0.3.0", and `0.3.0-rc.1` sorts
+ * ABOVE `0.3.0-0` but BELOW `0.3.0`. Without the prerelease marker a prerelease
+ * of the next version slipped into a range that explicitly excludes it, which is
+ * how every `^0.2.x` plugin looked compatible with a 0.3 core.
+ *
+ * @param {number} major
+ * @param {number} minor
+ * @param {number} patch
+ * @returns {{major:number, minor:number, patch:number, prerelease:number[], raw:string}}
+ */
+function upperBound(major, minor, patch) {
+  return { major, minor, patch, prerelease: [0], raw: '' };
+}
+
+/**
  * 展开单个 token 为比较器数组。
  * @param {string} token
+ * @param {boolean} [includePrerelease] 放宽下界到 `-0`，让该版本的预发布也能命中
  * @returns {Array<{op:'>'|'>='|'<'|'<='|'=', version:ParsedVersion}>|null}
  */
-function expandToken(token) {
+function expandToken(token, includePrerelease = false) {
   const m = /^(\^|~|>=|<=|>|<|=)?\s*(.+)$/.exec(token);
   if (!m) return null;
   const op = m[1] || '';
@@ -141,22 +167,31 @@ function expandToken(token) {
 
   const lower = partial(body);
   if (!lower) return null;
+  // `includePrerelease` relaxes a lower bound to `X.Y.Z-0` only for an x-range
+  // (`1`, `1.2`, `0.2.x`). A full version keeps its exact bound: `^0.2.0` is
+  // `>=0.2.0 <0.3.0-0`, so 0.2.0-rc.1 is still excluded. Verified against the
+  // semver 7.8.6 that dsh itself runs.
+  const relaxLower = includePrerelease
+    && lower.parts < 3
+    && (op === '^' || op === '~' || op === '');
   const lowerVersion = {
     major: lower.major,
     minor: lower.minor,
     patch: lower.patch,
-    prerelease: lower.prerelease || [],
+    prerelease: lower.prerelease?.length
+      ? lower.prerelease
+      : (relaxLower ? [0] : []),
     raw: body,
   };
 
   if (op === '^') {
     let upper;
     if (lower.major > 0 || lower.parts === 1) {
-      upper = { major: lower.major + 1, minor: 0, patch: 0, prerelease: [], raw: '' };
+      upper = upperBound(lower.major + 1, 0, 0);
     } else if (lower.minor > 0 || lower.parts === 2) {
-      upper = { major: 0, minor: lower.minor + 1, patch: 0, prerelease: [], raw: '' };
+      upper = upperBound(0, lower.minor + 1, 0);
     } else {
-      upper = { major: 0, minor: 0, patch: lower.patch + 1, prerelease: [], raw: '' };
+      upper = upperBound(0, 0, lower.patch + 1);
     }
     return [
       { op: '>=', version: lowerVersion },
@@ -166,8 +201,8 @@ function expandToken(token) {
 
   if (op === '~') {
     const upper = lower.parts <= 1
-      ? { major: lower.major + 1, minor: 0, patch: 0, prerelease: [], raw: '' }
-      : { major: lower.major, minor: lower.minor + 1, patch: 0, prerelease: [], raw: '' };
+      ? upperBound(lower.major + 1, 0, 0)
+      : upperBound(lower.major, lower.minor + 1, 0);
     return [
       { op: '>=', version: lowerVersion },
       { op: '<', version: upper },
@@ -178,8 +213,8 @@ function expandToken(token) {
     if (lower.wildcard) return [];
     if (op === '<=' && lower.parts < 3) {
       const upper = lower.parts === 1
-        ? { major: lower.major + 1, minor: 0, patch: 0, prerelease: [], raw: '' }
-        : { major: lower.major, minor: lower.minor + 1, patch: 0, prerelease: [], raw: '' };
+        ? upperBound(lower.major + 1, 0, 0)
+        : upperBound(lower.major, lower.minor + 1, 0);
       return [{ op: '<', version: upper }];
     }
     if (op === '>' && lower.parts < 3) {
@@ -195,8 +230,8 @@ function expandToken(token) {
   if (lower.wildcard) return [];
   if (lower.parts === 3) return [{ op: '=', version: lowerVersion }];
   const upper = lower.parts === 1
-    ? { major: lower.major + 1, minor: 0, patch: 0, prerelease: [], raw: '' }
-    : { major: lower.major, minor: lower.minor + 1, patch: 0, prerelease: [], raw: '' };
+    ? upperBound(lower.major + 1, 0, 0)
+    : upperBound(lower.major, lower.minor + 1, 0);
   return [
     { op: '>=', version: lowerVersion },
     { op: '<', version: upper },
@@ -210,10 +245,12 @@ function expandToken(token) {
 
 /**
  * @param {string} range
+ * @param {{includePrerelease?:boolean}} [options]
  * @returns {ComparatorSet[]|null} null 表示范围非法
  */
-export function parseRange(range) {
+export function parseRange(range, options = {}) {
   if (typeof range !== 'string') return null;
+  const includePrerelease = options.includePrerelease === true;
   const trimmed = range.trim();
   if (trimmed === '') return [[]];
   const sets = [];
@@ -227,11 +264,17 @@ export function parseRange(range) {
       const low = partial(hyphen[1]);
       const high = partial(hyphen[2]);
       if (!low || !high) return null;
-      const lowVersion = { major: low.major, minor: low.minor, patch: low.patch, prerelease: low.prerelease || [], raw: '' };
+      const lowVersion = {
+        major: low.major,
+        minor: low.minor,
+        patch: low.patch,
+        prerelease: low.prerelease?.length ? low.prerelease : (includePrerelease ? [0] : []),
+        raw: '',
+      };
       const highVersion = high.parts < 3
         ? (high.parts === 1
-          ? { major: high.major + 1, minor: 0, patch: 0, prerelease: [], raw: '' }
-          : { major: high.major, minor: high.minor + 1, patch: 0, prerelease: [], raw: '' })
+          ? upperBound(high.major + 1, 0, 0)
+          : upperBound(high.major, high.minor + 1, 0))
         : { major: high.major, minor: high.minor, patch: high.patch, prerelease: high.prerelease || [], raw: '' };
       sets.push([
         { op: '>=', version: lowVersion },
@@ -242,7 +285,7 @@ export function parseRange(range) {
     const comparators = [];
     for (const token of normalizedSet.split(/\s+/)) {
       if (!token) continue;
-      const expanded = expandToken(token);
+      const expanded = expandToken(token, includePrerelease);
       if (!expanded) return null;
       comparators.push(...expanded);
     }
@@ -274,10 +317,13 @@ function testComparator(version, comparator) {
  * @returns {boolean}
  */
 export function satisfies(version, range, options = {}) {
-  const includePrerelease = options.includePrerelease !== false;
+  // Standard semver excludes prereleases unless the caller opts in. Defaulting
+  // to true made `satisfies('1.2.3-rc.1', '>=1.0.0')` true, which is not what an
+  // `engines` range means.
+  const includePrerelease = options.includePrerelease === true;
   const v = typeof version === 'string' ? parse(version) : version;
   if (!v) return false;
-  const sets = parseRange(range);
+  const sets = parseRange(range, { includePrerelease });
   if (!sets) return false;
 
   if (v.prerelease.length > 0 && !includePrerelease) {

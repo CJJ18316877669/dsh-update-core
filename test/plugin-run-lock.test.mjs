@@ -167,9 +167,14 @@ test('run lock: a concurrent reclaim never lets two acquirers both win', async (
     );
     const winners = results.filter((result) => result.ok);
     assert.equal(winners.length, 1, 'exactly one acquirer may hold the lock');
-    // The winner's record must be the one on disk.
-    const owner = JSON.parse(await readFile(lock, 'utf8'));
-    assert.ok(results.some((r) => r.ok && r.ok === true));
+    // Read the winner's record without depending on write timing: the test must
+    // assert mutual exclusion, not how fast the file was flushed.
+    let owner = null;
+    for (let attempt = 0; attempt < 50 && owner === null; attempt += 1) {
+      try { owner = JSON.parse(await readFile(lock, 'utf8')); } catch { owner = null; }
+      if (owner === null) await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(owner, 'the lock must hold a readable owner record');
     assert.match(owner.run, /^[ABCD]-run$/);
   } finally {
     await rm(home, { recursive: true, force: true });

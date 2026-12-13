@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, open, readFile, rename, stat, unlink, utimes, writeFile } from 'node:fs/promises';
+import { link, mkdir, readFile, rename, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 export const RUN_LOCK_TTL_MS = 3 * 60_000;
@@ -115,19 +115,26 @@ export async function acquireRunLock(lockPath, run, ttlMs = RUN_LOCK_TTL_MS) {
   let recovered = false;
   let recoveredOwner = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    let handle;
+    let tempLock = null;
     try {
-      handle = await open(lockPath, 'wx');
-      await handle.writeFile(`${JSON.stringify({
+      // Create the lock with content already in place. `open(lockPath, 'wx')`
+      // leaves an empty file between create and write, and a peer that reads it in
+      // that window cannot attribute an owner, judges the lock orphaned, and takes
+      // it — two runs then believe they hold it. `link` is atomic and fails with
+      // EEXIST once the target exists, so a reader never sees a half-written lock.
+      tempLock = `${lockPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+      await writeFile(tempLock, `${JSON.stringify({
         run,
         pid: process.pid,
         role: 'plugin',
         createdAt: new Date().toISOString(),
       }, null, 2)}\n`, 'utf8');
-      await handle.close();
+      await link(tempLock, lockPath);
+      await unlink(tempLock).catch(() => {});
+      tempLock = null;
       return { ok: true, path: lockPath, recovered, recoveredOwner };
     } catch (error) {
-      if (handle) await handle.close().catch(() => {});
+      if (tempLock) await unlink(tempLock).catch(() => {});
       // EPERM/EBUSY show up on Windows while a lock file is being deleted or is
       // momentarily held by a scanner. They are contention, not a fatal error:
       // treating them as fatal crashed the updater instead of retrying.

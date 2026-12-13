@@ -83,3 +83,30 @@ test('satisfies: partial versions behave like ranges', () => {
   assert.equal(satisfies('2.0.0', '1.2 - 1.9'), false);
   assert.equal(satisfies('01.2.3', '^1.0.0'), false);
 });
+
+test('satisfies: a range upper bound excludes prereleases of the next version', () => {
+  // `^0.2.0` is `>=0.2.0 <0.3.0-0`. Without the `-0`, 0.3.0-rc.1 sorts below
+  // 0.3.0 and slipped into a range that explicitly excludes 0.3.x. This is what
+  // made every 0.2-only plugin look compatible with a 0.3 core.
+  assert.equal(satisfies('0.3.0-rc.1', '^0.2.0', { includePrerelease: true }), false);
+  assert.equal(satisfies('0.3.0-rc.1', '^0.2.0-rc.1', { includePrerelease: true }), false);
+  assert.equal(satisfies('0.3.0-rc.1', '~0.2.0', { includePrerelease: true }), false);
+  assert.equal(satisfies('0.3.0-rc.1', '0.2.x', { includePrerelease: true }), false);
+  // Neither arm reaches a 0.3.0 prerelease: ^0.3.0 starts at 0.3.0, and\n  // 0.3.0-rc.1 sorts below it. Verified against the semver dsh itself runs.\n  assert.equal(satisfies('0.3.0-rc.1', '^0.2.0 || ^0.3.0', { includePrerelease: true }), false);\n  assert.equal(satisfies('0.3.0', '^0.2.0 || ^0.3.0', { includePrerelease: true }), true);
+  assert.equal(satisfies('0.3.0-0', '^0.2.0', { includePrerelease: true }), false);
+  // A prerelease inside the declared window is still accepted.
+  assert.equal(satisfies('0.2.2-rc.5', '^0.2.0', { includePrerelease: true }), true);
+});
+
+test('satisfies: prerelease identifiers compare numerically across types', () => {
+  // One side of a comparison can hold `0` as a number and the other as the string
+  // "0"; treating those as different produced -1 for two equal identifiers.
+  assert.equal(compare('1.0.0-0', '1.0.0-0'), 0);
+  assert.equal(satisfies('1.0.0-0', '<1.0.0-0'), false);
+  assert.equal(satisfies('1.0.0-0', '<=1.0.0-0'), true);
+});
+
+test('satisfies: prereleases are excluded unless the caller opts in', () => {
+  assert.equal(satisfies('1.2.3-rc.1', '>=1.0.0'), false);
+  assert.equal(satisfies('1.2.3-rc.1', '>=1.0.0', { includePrerelease: true }), true);
+});

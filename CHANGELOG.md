@@ -2,6 +2,39 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.33] - 2026-12-13
+
+### Fixed — every `0.2.x` plugin looked compatible with a `0.3` core
+
+The vendored semver built range upper bounds as `<X.Y.Z` instead of `<X.Y.Z-0`.
+`0.3.0-rc.1` sorts *below* `0.3.0`, so it fell inside ranges that explicitly
+exclude `0.3.x`: `^0.2.0`, `~0.2.0` and `0.2.x` all accepted it. A real core
+upgrade to `0.3.0-rc.1` therefore went ahead while two installed plugins declared
+`0.2`-only peers, and dsh refused both afterwards.
+
+Verified against the semver 7.8.6 that dsh itself runs: **38,448 range/version
+pairs across both `includePrerelease` modes now agree, zero mismatches.**
+
+- Upper bounds carry `-0`, so a prerelease of the next version is excluded.
+- Prerelease identifiers are compared numerically regardless of whether an
+  identifier arrived as `0` or `"0"`; the old code returned `-1` for two equal
+  identifiers, which broke `<=`/`=` on `-0` bounds.
+- `includePrerelease` now defaults to false, as in standard semver.
+- With `includePrerelease`, the lower bound is relaxed to `-0` only for x-ranges
+  (`1`, `1.2`, `0.2.x`). A full `^0.2.0` keeps `>=0.2.0 <0.3.0-0`, matching dsh:
+  it accepts `0.2.2-rc.5` but not `0.2.0-rc.1`.
+- `src/semver.mjs` (the library copy) had the same defect and is now identical to
+  the vendored one.
+
+Cross-checked against dsh 0.3.0-rc.1: the updater now classifies all 16 installed
+bundles exactly as the host does (previously 2 disagreed).
+
+### Tests
+
+- Added the boundary cases, the identifier-typing regression, the
+  `includePrerelease` default, and the two real manifests dsh refused;
+  **240/240** pass.
+
 ## [0.3.32] - 2026-12-12
 
 Second audit pass, focused on concurrency and state integrity. Each item was

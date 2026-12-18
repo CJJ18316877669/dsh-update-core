@@ -346,6 +346,7 @@ function rollbackCapabilities(coreState, ttlDays) {
       (coreState?.rollbackPackage && existsSync(coreState.rollbackPackage))
       || (coreState?.profileBackup && existsSync(join(coreState.profileBackup, 'package.json'))),
     ),
+    coreInstallerError: coreState?.rollbackInstallerError || null,
     coreExpired: expired.expired === true,
     coreExpiredReason: expired.reason || null,
     coreAgeDays: Number.isFinite(expired.ageDays) ? expired.ageDays : null,
@@ -715,6 +716,7 @@ export function mountRoutes(webServer, config = {}) {
       const prepare = async () => {
         let installer = '';
         let rollbackInstaller = '';
+        let rollbackInstallerError = null;
         try {
           if (installCore) {
             if (!snapshot.core.installerUrl) throw new Error('官方 feed 没有安装包地址');
@@ -733,7 +735,7 @@ export function mountRoutes(webServer, config = {}) {
                 });
               },
             );
-            const rollbackUrl = desktopInstallerUrl(snapshot.current);
+            const rollbackUrl = desktopInstallerUrl(snapshot.current, snapshot.core.installerUrl);
             if (rollbackUrl) {
               try {
                 rollbackInstaller = await downloadRollbackVerified(
@@ -749,10 +751,13 @@ export function mountRoutes(webServer, config = {}) {
                     });
                   },
                 );
-              } catch {
+              } catch (error) {
                 // A local/unsigned build may not have an official rollback installer.
                 rollbackInstaller = '';
+                rollbackInstallerError = error instanceof Error ? error.message : String(error);
               }
+            } else {
+              rollbackInstallerError = '无法生成当前版本的回滚安装包地址';
             }
           }
 
@@ -774,6 +779,9 @@ export function mountRoutes(webServer, config = {}) {
             rollbackInstaller: installCore
               ? (rollbackInstaller || null)
               : (previousCoreState?.rollbackInstaller || null),
+            rollbackInstallerError: installCore
+              ? rollbackInstallerError
+              : (previousCoreState?.rollbackInstallerError || null),
             rollbackPackage: join(backupDir, 'package.json'),
             profileBackup: backupDir,
             lastRun: stamp,
@@ -807,6 +815,7 @@ export function mountRoutes(webServer, config = {}) {
             '--rollback-version', snapshot.current,
             ...(installer ? ['--installer', installer] : []),
             ...(rollbackInstaller ? ['--rollback-installer', rollbackInstaller] : []),
+            ...(rollbackInstallerError ? ['--rollback-installer-error', rollbackInstallerError] : []),
           ], snapshot.exe, { lockPath, run: stamp });
           stopLockHeartbeat?.();
           stopLockHeartbeat = null;

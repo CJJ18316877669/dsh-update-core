@@ -674,6 +674,10 @@
     if (data.unverifiedTargets?.length) {
       badges.push('<span class="badge warn">' + data.unverifiedTargets.length + ' 个新版插件缺少兼容契约，未自动更新</span>');
     }
+    if (!data.rollback?.core && data.rollback?.coreInstallerError) {
+      badges.push('<span class="badge warn" title="' + esc(data.rollback.coreInstallerError) +
+        '">核心回滚包准备失败</span>');
+    }
     $('state').innerHTML = badges.join('');
 
     $('update').disabled = !data.updateAvailable || busy;
@@ -825,9 +829,11 @@
   $('update').onclick = async () => {
     if (!snapshot || !snapshot.updateAvailable) return;
     const coreText = snapshot.core.update ? ('核心 ' + snapshot.current + ' → ' + snapshot.core.version) : '核心不变';
-    const rollbackText = snapshot.rollback?.core
-      ? '已准备核心回滚包。'
-      : '注意：本次没有可用的核心回滚包，只准备插件回滚。';
+    const rollbackText = snapshot.core.update
+      ? '更新前会尝试下载当前版本的核心回滚包。'
+      : (snapshot.rollback?.core
+        ? '已准备核心回滚包。'
+        : '注意：本次没有可用的核心回滚包，只准备插件回滚。');
     const warningText = snapshot.sourceWarnings?.length
       ? snapshot.sourceWarnings.length + ' 个插件源暂时无法检查，这些插件将保持当前版本。'
       : '';

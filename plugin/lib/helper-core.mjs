@@ -23,6 +23,17 @@ export function versionMatches(actualVersion, expectedVersion) {
 }
 
 /**
+ * Whether the installed executable still needs to be replaced to reach the
+ * rollback target. When a failed installer left the previous version in place,
+ * there is nothing to roll back and claiming "core could not be rolled back"
+ * is misleading.
+ */
+export function coreRollbackRequired(currentVersion, rollbackVersion) {
+  if (!rollbackVersion || !parse(rollbackVersion)) return true;
+  return !versionMatches(currentVersion, rollbackVersion);
+}
+
+/**
  * Arguments for the forced close of one Desktop process.
  *
  * `/T` must never be used here: the update supervisor and helper are spawned by
@@ -67,13 +78,15 @@ export function rollbackMessage({
   profileMutated,
   profileRestored,
   appHealthy,
+  failure = '',
 }) {
   if (complete) return '已回滚，应用已通过启动健康检查';
   const problems = [];
   if (coreMutated && !coreRolledBack) problems.push('核心未能回滚');
   if (profileMutated && !profileRestored) problems.push('插件 profile 未能完整恢复');
   if (!appHealthy) problems.push('应用未通过启动健康检查');
-  return `回滚未完整完成：${problems.join('；') || '存在未恢复的变更'}`;
+  const cause = failure ? `；原因：${failure}` : '';
+  return `回滚未完整完成：${problems.join('；') || '存在未恢复的变更'}${cause}`;
 }
 
 /**

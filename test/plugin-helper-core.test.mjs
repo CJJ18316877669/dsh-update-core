@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  coreRollbackRequired,
   decideRollbackOutcome,
   desktopKillArgs,
   normalizeProductVersion,
@@ -159,6 +161,27 @@ test('rollback message names the layers that failed', () => {
   assert.match(message, /应用未通过启动健康检查/);
 });
 
+test('rollback message keeps the original failure reason visible', () => {
+  const message = rollbackMessage({
+    complete: false,
+    coreMutated: true,
+    coreRolledBack: false,
+    profileMutated: false,
+    profileRestored: null,
+    appHealthy: true,
+    failure: '核心安装失败（exit 2）',
+  });
+  assert.match(message, /核心未能回滚/);
+  assert.match(message, /原因：核心安装失败（exit 2）/);
+});
+
+test('rollback core: an executable still at the previous version needs no rollback', () => {
+  assert.equal(coreRollbackRequired('0.3.0-rc.2', '0.3.0-rc.2'), false);
+  assert.equal(coreRollbackRequired('0.3.0-rc.4', '0.3.0-rc.2'), true);
+  assert.equal(coreRollbackRequired('', '0.3.0-rc.2'), true);
+  assert.equal(coreRollbackRequired('0.3.0-rc.2', ''), true);
+});
+
 test('helper relaunch: a spawn that exits at once is not treated as running', async () => {
   const module = await import('../plugin/lib/helper.mjs');
   // `desktopProcesses` brackets the query with a powershell call, so a timeout
@@ -231,4 +254,35 @@ test('helper relaunch: bringing the window forward is best effort, never fatal',
   // immediately instead of running a Win32 call against an unknown target.
   const activated = await module.bringDesktopToFront(1);
   assert.equal(activated, false);
+});
+
+test('helper core install: only staging directories created by this run are removed', async () => {
+  const module = await import('../plugin/lib/helper.mjs');
+  const root = await mkdtemp(join(tmpdir(), 'dsh-staging-'));
+  const installDir = join(root, 'DeepSeekHarness');
+  const oldStaging = join(root, 'DeepSeekHarness.new-{OLD}');
+  const newStaging = join(root, 'DeepSeekHarness.new-{NEW}');
+  try {
+    await mkdir(installDir, { recursive: true });
+    await mkdir(oldStaging, { recursive: true });
+    const before = await module.installerStagingDirs(installDir);
+    assert.deepEqual(before, [oldStaging]);
+
+    await mkdir(newStaging, { recursive: true });
+    await writeFile(join(newStaging, 'version'), '0.3.0-rc.4');
+    await module.cleanupInstallerStaging(installDir, before);
+
+    assert.equal(existsSync(installDir), true);
+    assert.equal(existsSync(oldStaging), true, 'a pre-existing staging dir is not ours to delete');
+    assert.equal(existsSync(newStaging), false, 'the failed run staging dir is removed');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('helper core install: installer exit codes are observed without pipes', async () => {
+  const module = await import('../plugin/lib/helper.mjs');
+  const outcome = await module.runInstaller(process.execPath, ['-e', 'process.exit(7)']);
+  assert.equal(outcome.code, 7);
+  assert.equal(outcome.timedOut, false);
 });

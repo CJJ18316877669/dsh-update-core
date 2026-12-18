@@ -44,7 +44,10 @@ test('retention: current rollback point and history are kept, obsolete installer
 
     const outcome = await pruneUpdateArtifacts(root, { keepRuns: 2, coreState });
     assert.equal(outcome.skipped, null);
-    assert.equal(existsSync(join(root, current, 'installer.exe')), true);
+    // The newest run's installer.exe is not referenced by the rollback point
+    // either: a failed run leaves a multi-hundred-MB download behind, and the
+    // rollback installer is already protected through `preserveFiles`.
+    assert.equal(existsSync(join(root, current, 'installer.exe')), false);
     assert.equal(existsSync(join(root, current, 'rollback-installer.exe')), true);
     assert.equal(existsSync(join(root, current, 'profile-backup', 'package.json')), true);
     assert.equal(existsSync(join(root, runs[1], 'result.json')), true);

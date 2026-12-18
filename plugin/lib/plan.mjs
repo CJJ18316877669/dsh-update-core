@@ -1005,9 +1005,34 @@ export async function readDesktopVersion(exe) {
   return normalizeDesktopVersion(metadata?.product || registered?.version);
 }
 
-export function desktopInstallerUrl(version) {
+const DESKTOP_INSTALLER_DIR = 'https://download.deepseek.com/dsh-desk/bin/win-x64/stable/';
+
+/**
+ * URL of the official installer for one Desktop release.
+ *
+ * The feed publishes installers under `/bin/win-x64/stable/`; the older
+ * `/bin/win-x64/` path without the channel segment returns HTTP 404. Passing
+ * the installer URL from the current feed as `template` keeps the rollback
+ * package in the same directory as the release it belongs to.
+ */
+export function desktopInstallerUrl(version, template = '') {
   if (!version || !parse(version)) return null;
-  return `https://download.deepseek.com/dsh-desk/bin/win-x64/deepseek-harness-${version}-win-x64.exe`;
+  const fileName = `deepseek-harness-${version}-win-x64.exe`;
+  const source = String(template || '').trim();
+  if (source) {
+    try {
+      const url = new URL(source);
+      if (url.protocol === 'https:' && /\/win-x64\//i.test(url.pathname)) {
+        url.pathname = url.pathname.replace(/[^/]*$/, fileName);
+        url.search = '';
+        url.hash = '';
+        return url.toString();
+      }
+    } catch {
+      // Fall back to the official stable path below.
+    }
+  }
+  return `${DESKTOP_INSTALLER_DIR}${fileName}`;
 }
 
 function feedValue(value) {

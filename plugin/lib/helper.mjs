@@ -1,13 +1,14 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { closeSync, existsSync, openSync } from 'node:fs';
-import { readFile, unlink } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { readFile, readdir, rm, unlink } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   readDesktopVersion,
 } from './plan.mjs';
 import { readJson, writeJson } from './store.mjs';
 import {
+  coreRollbackRequired,
   decideRollbackOutcome,
   desktopKillArgs,
   normalizeProductVersion,
@@ -29,6 +30,7 @@ const planPath = arg('plan', '');
 const resultPath = arg('result');
 const installerPath = arg('installer', '');
 const rollbackInstaller = arg('rollback-installer', '');
+const rollbackInstallerError = arg('rollback-installer-error', '');
 const heartbeatPath = arg('heartbeat', '');
 const backupDir = arg('backup', '');
 const rollbackMode = arg('rollback-only', '') === '1';
@@ -45,6 +47,7 @@ const PNPM_TIMEOUT_MS = 15 * 60_000;
 const CLOSE_TIMEOUT_MS = 45_000;
 const STARTUP_LOG_WATCH_MS = 45_000;
 const STARTUP_LOG_POLL_MS = 1_000;
+const INSTALL_WATCH_MS = 1_500;
 
 let coreMutated = false;
 let profileMutated = false;
@@ -169,20 +172,123 @@ function run(command, args, options = {}) {
   });
 }
 
+/**
+ * Spawn the NSIS installer without pipes.
+ *
+ * The installer launches the Desktop after a successful update; a piped
+ * stdout/stderr would be inherited by that long-lived child, so `close` would
+ * not fire until the app exits. `stdio: 'ignore'` lets the installer finish
+ * independently while we still observe its exit code.
+ */
 function runInstaller(installer, args) {
-  const result = spawnSync(installer, args, {
-    windowsHide: true,
-    stdio: 'ignore',
-    timeout: INSTALL_TIMEOUT_MS,
-    env: process.env,
+  return new Promise((resolvePromise) => {
+    const child = spawn(installer, args, {
+      windowsHide: true,
+      stdio: 'ignore',
+      env: process.env,
+    });
+    let settled = false;
+    const finish = (code, stderr = '', timedOut = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise({ code, stdout: '', stderr, timedOut });
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* best effort */ }
+      if (child.pid) {
+        const killer = spawn('taskkill', ['/F', '/T', '/PID', String(child.pid)], {
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        killer.once('error', () => finish(124, `installer timed out after ${INSTALL_TIMEOUT_MS} ms`, true));
+        killer.once('close', () => finish(124, `installer timed out after ${INSTALL_TIMEOUT_MS} ms`, true));
+      } else {
+        finish(124, `installer timed out after ${INSTALL_TIMEOUT_MS} ms`, true);
+      }
+    }, INSTALL_TIMEOUT_MS);
+    timer.unref?.();
+    child.once('error', (error) => finish(-1, error.message));
+    child.once('close', (code, signal) => finish(
+      code ?? -1,
+      signal ? `signal ${signal}` : '',
+    ));
   });
-  const timedOut = result.error?.code === 'ETIMEDOUT';
-  return {
-    code: timedOut ? 124 : (result.status ?? -1),
-    stdout: '',
-    stderr: result.error?.message || (result.signal ? `signal ${result.signal}` : ''),
-    timedOut,
-  };
+}
+
+async function forceCloseDesktop() {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const listing = await desktopProcesses();
+    if (!listing.ok) return { ok: false, error: listing.error };
+    if (listing.pids.length === 0) return { ok: true, pids: [] };
+    for (const pid of listing.pids) {
+      await run('taskkill', desktopKillArgs(pid), { timeoutMs: 20_000 });
+    }
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
+  }
+  const listing = await desktopProcesses();
+  return listing.ok && listing.pids.length === 0
+    ? { ok: true, pids: [] }
+    : { ok: false, error: listing.error || 'still running' };
+}
+
+/**
+ * Run the installer while guarding the installation directory from an instance
+ * started mid-install. The installer extracts the new release beside the old
+ * directory and then swaps; a Desktop launched during extraction holds the old
+ * files open and makes the swap fail. Closing such an instance immediately
+ * keeps the swap possible.
+ */
+async function runInstallerGuarded(installer, args) {
+  let appRelaunched = false;
+  let settled = false;
+  const installerRun = runInstaller(installer, args);
+  const watcher = (async () => {
+    while (!settled) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, INSTALL_WATCH_MS));
+      if (settled) break;
+      const listing = await desktopProcesses().catch(() => ({ ok: false }));
+      if (settled) break;
+      if (!listing.ok || listing.pids.length === 0) continue;
+      appRelaunched = true;
+      await forceCloseDesktop().catch(() => {});
+    }
+  })();
+  let installed;
+  try {
+    installed = await installerRun;
+  } finally {
+    settled = true;
+  }
+  await watcher.catch(() => {});
+  return { installed, appRelaunched };
+}
+
+async function installerStagingDirs(installDir) {
+  const parent = dirname(installDir);
+  const prefix = `${basename(installDir)}.new-`;
+  let entries = [];
+  try {
+    entries = await readdir(parent, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith(prefix))
+    .map((entry) => join(parent, entry.name));
+}
+
+/**
+ * Remove staging directories created by a failed installer run. Directories
+ * that already existed before the run are left alone: they may belong to
+ * another installation or a concurrent installer.
+ */
+async function cleanupInstallerStaging(installDir, before = []) {
+  const known = new Set(before);
+  for (const dir of await installerStagingDirs(installDir)) {
+    if (known.has(dir)) continue;
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 function appStartupLogPath() {
@@ -681,14 +787,24 @@ async function updatePlugins(plan) {
 }
 
 async function rollbackCore() {
+  const current = await installedCoreVersion();
+  if (!coreRollbackRequired(current, rollbackVersion)) {
+    const version = normalizeProductVersion(current);
+    result.coreVersion = version;
+    return { ok: true, unchanged: true, version };
+  }
   if (!rollbackInstaller || !existsSync(rollbackInstaller)) {
-    return { ok: false, reason: 'no-rollback-installer' };
+    return {
+      ok: false,
+      reason: 'no-rollback-installer',
+      ...(rollbackInstallerError ? { detail: rollbackInstallerError } : {}),
+    };
   }
   const closed = await closeDesktop();
   if (closed.code !== 0) {
     return { ok: false, reason: 'close-desktop-failed', detail: (closed.stderr || '').slice(-1000) };
   }
-  const installed = runInstaller(rollbackInstaller, ['/S', '--updated']);
+  const installed = await runInstaller(rollbackInstaller, ['/S', '--updated']);
   if (installed.code !== 0) {
     return {
       ok: false,
@@ -711,6 +827,7 @@ async function failWithRollback(message, detail = '', options = {}) {
     await save({
       state: 'failed',
       message,
+      failure: message,
       detail,
       appHealthy: healthy.ok,
       startupLog: healthy.startupLog || null,
@@ -758,7 +875,9 @@ async function failWithRollback(message, detail = '', options = {}) {
         profileMutated,
         profileRestored,
         appHealthy: healthy.ok,
+        failure: message,
       }),
+    failure: message,
     detail,
     rolledBack: outcome.rolledBack,
     coreRolledBack,
@@ -865,9 +984,27 @@ async function updateFlow() {
 
   if (installerPath) {
     coreMutated = true;
+    const installDir = dirname(exe);
+    const stagingBefore = await installerStagingDirs(installDir);
     await save({ state: 'installing-core', message: `正在安装 DeepSeek Harness ${plan.targetCore}…` });
-    const installed = runInstaller(installerPath, ['/S', '--updated']);
+    let attempt = await runInstallerGuarded(installerPath, ['/S', '--updated']);
+    let installed = attempt.installed;
+    if (installed.code !== 0 && attempt.appRelaunched) {
+      // The old app was started again while the installer was extracting. It
+      // holds the install directory open and made the swap fail; close it and
+      // retry the installer once.
+      await forceCloseDesktop().catch(() => {});
+      await save({
+        state: 'installing-core',
+        message: `核心安装被重新启动的旧实例打断（exit ${installed.code}），已关闭旧实例，正在重试…`,
+      });
+      attempt = await runInstallerGuarded(installerPath, ['/S', '--updated']);
+      installed = attempt.installed;
+    }
     if (installed.code !== 0) {
+      const current = await installedCoreVersion();
+      if (!coreRollbackRequired(current, rollbackVersion)) coreMutated = false;
+      await cleanupInstallerStaging(installDir, stagingBefore).catch(() => {});
       await failWithRollback(
         installed.timedOut ? '核心安装超时' : `核心安装失败（exit ${installed.code}）`,
         (installed.stderr || installed.stdout).slice(-4000),
@@ -876,9 +1013,13 @@ async function updateFlow() {
     }
     const version = await waitVersion(plan.targetCore);
     if (!version) {
-      await failWithRollback(`安装后未检测到精确版本 ${plan.targetCore}`);
+      const current = await installedCoreVersion();
+      if (!coreRollbackRequired(current, rollbackVersion)) coreMutated = false;
+      await cleanupInstallerStaging(installDir, stagingBefore).catch(() => {});
+      await failWithRollback(`安装后未检测到精确版本 ${plan.targetCore}（当前 ${current || '未知'}）`);
       return;
     }
+    await cleanupInstallerStaging(installDir, stagingBefore).catch(() => {});
     result.coreVersion = version;
   }
 
@@ -965,12 +1106,15 @@ if (isMain) {
 export {
   backupProfileFiles,
   bringDesktopToFront,
+  cleanupInstallerStaging,
   closeDesktop,
   failWithRollback,
+  installerStagingDirs,
   launchAndVerify,
   launchDesktop,
   restoreProfileBackup,
   run,
+  runInstaller,
   updatePlugins,
   updateFlow,
   waitDesktopRunning,

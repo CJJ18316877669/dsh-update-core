@@ -58,3 +58,11 @@ test('plugin-only hot run releases the gate and the lock on every path', () => {
   // A refusal must not leave the gate held, or every later click would 409.
   assert.match(hot, /catch \(error\) \{[\s\S]*?gate\.release\(\);[\s\S]*?throw error;/);
 });
+
+test('core rollback installer: uses the feed directory and records a failed download', () => {
+  const prepare = blockOf(source, 'const prepare = async () => {', 'void prepare();');
+  assert.match(prepare, /desktopInstallerUrl\(snapshot\.current, snapshot\.core\.installerUrl\)/);
+  assert.match(prepare, /rollbackInstallerError = error instanceof Error \? error\.message/);
+  assert.match(prepare, /rollbackInstallerError: installCore/);
+  assert.match(prepare, /--rollback-installer-error/);
+});

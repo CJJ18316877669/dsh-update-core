@@ -2,6 +2,47 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.34] - 2026-12-18
+
+### Fixed — the core rollback installer was downloaded from a 404 URL
+
+`desktopInstallerUrl()` built `/bin/win-x64/deepseek-harness-<version>-win-x64.exe`,
+but the official feed publishes installers under `/bin/win-x64/stable/`. The
+rollback download failed on every core update and the error was swallowed, so a
+failed core install had no way back and reported `no-rollback-installer`.
+
+- The rollback URL now reuses the directory of the feed's own installer URL
+  (falling back to the `/stable/` path) and the download failure is recorded in
+  `core-state.json` and passed to the helper for the failure result.
+
+### Fixed — a Desktop relaunched during a core install broke the installer swap
+
+The NSIS installer extracts the new release to `<installDir>.new-<guid>` and
+then swaps directories. An old Desktop started while it extracts holds the old
+files open and makes the swap fail, leaving the staging directory behind.
+
+- The helper watches for Desktop processes while the installer runs, closes any
+  instance that appears, and retries the installer once when a relaunch
+  interrupted it.
+- Staging directories created by the failed run are removed.
+- When the installer fails but the executable still reports the previous
+  version, the core is treated as unchanged instead of claiming a rollback
+  failed, and the original installer error (with its exit code) is kept in the
+  result.
+
+### Fixed — failed runs kept their downloaded installer
+
+The retention pass exempted the newest run from artifact cleanup, so a failed
+run's 300+ MB `installer.exe` stayed forever. The newest run's rollback files
+are already protected by the core state; unreferenced installers are now
+released like every other run's.
+
+### Tests
+
+- Rollback URL (including the feed-directory template), failure-cause message,
+  unchanged-core detection, staging-directory cleanup and the source contracts
+  for the rollback download path; **245/245** pass.
+
 ## [0.3.33] - 2026-12-13
 
 ### Fixed — every `0.2.x` plugin looked compatible with a `0.3` core

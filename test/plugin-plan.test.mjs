@@ -646,7 +646,16 @@ test('desktop feed: accepts the folded URL and sha512 blocks used by the officia
 test('desktop installer URL follows the official versioned path', () => {
   assert.equal(
     desktopInstallerUrl('0.2.2-rc.1'),
-    'https://download.deepseek.com/dsh-desk/bin/win-x64/deepseek-harness-0.2.2-rc.1-win-x64.exe',
+    'https://download.deepseek.com/dsh-desk/bin/win-x64/stable/deepseek-harness-0.2.2-rc.1-win-x64.exe',
+  );
+  // The feed's own URL carries the channel directory; the rollback package
+  // must stay in that same directory instead of the legacy path that 404s.
+  assert.equal(
+    desktopInstallerUrl(
+      '0.3.0-rc.2',
+      'https://download.deepseek.com/dsh-desk/bin/win-x64/stable/deepseek-harness-0.3.0-rc.4-win-x64.exe',
+    ),
+    'https://download.deepseek.com/dsh-desk/bin/win-x64/stable/deepseek-harness-0.3.0-rc.2-win-x64.exe',
   );
   assert.equal(desktopInstallerUrl('not-a-version'), null);
 });

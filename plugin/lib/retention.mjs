@@ -173,11 +173,13 @@ export async function pruneUpdateArtifacts(updatesDir, options = {}) {
   for (let index = 0; index < runs.length; index += 1) {
     const run = runs[index];
     const runDir = join(root, run);
-    if (run === preserveRun) continue;
     if (index >= keepRuns) {
       await removeDir(root, runDir, removed, planned, dryRun);
       continue;
     }
+    // The newest run is not exempt from artifact cleanup: a failed run leaves
+    // its downloaded `installer.exe` behind, and the current rollback point is
+    // already protected through `preserveFiles` and `preservedBackupDir`.
     for (const name of LARGE_ARTIFACTS) {
       const target = join(runDir, name);
       if (!preserveFiles.has(resolve(target))) {

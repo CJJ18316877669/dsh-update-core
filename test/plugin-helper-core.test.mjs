@@ -225,7 +225,7 @@ test('helper relaunch: a stale expected pid is not required when the app is up',
   }
 });
 
-test('helper relaunch: the app is never spawned with windowsHide', async () => {
+test('helper relaunch: uses DSH --updated and never spawns the app with windowsHide', async () => {
   // `windowsHide` sets SW_HIDE in STARTUPINFO. For a console child that is what
   // we want, but the Desktop inherits it and its main window can open hidden,
   // which reads as "the restart did not bring the app back".
@@ -236,12 +236,14 @@ test('helper relaunch: the app is never spawned with windowsHide', async () => {
   // The two places that start the Desktop itself. Comments are stripped first:
   // the fix explains itself in a comment that names the flag it avoids.
   const stripComments = (text) => text.replace(/\/\/[^\n]*/g, '');
-  const fromHelper = /child = spawn\(exe, \[\], \{([\s\S]*?)\}\)/.exec(helper);
-  const fromSupervisor = /spawn\(exe, \[\], \{([\s\S]*?)\}\)/.exec(supervisor);
+  const fromHelper = /child = spawn\(exe, (\[[^\]]*\]), \{([\s\S]*?)\}\)/.exec(helper);
+  const fromSupervisor = /spawn\(exe, (\[[^\]]*\]), \{([\s\S]*?)\}\)/.exec(supervisor);
   assert.ok(fromHelper, 'helper app launch not found');
   assert.ok(fromSupervisor, 'supervisor app launch not found');
-  assert.doesNotMatch(stripComments(fromHelper[1]), /windowsHide/, 'helper must not hide the app window');
-  assert.doesNotMatch(stripComments(fromSupervisor[1]), /windowsHide/, 'supervisor must not hide the app window');
+  assert.match(fromHelper[1], /'--updated'/, 'helper must pass DSH the raise-after-update flag');
+  assert.match(fromSupervisor[1], /'--updated'/, 'supervisor must pass DSH the raise-after-update flag');
+  assert.doesNotMatch(stripComments(fromHelper[2]), /windowsHide/, 'helper must not hide the app window');
+  assert.doesNotMatch(stripComments(fromSupervisor[2]), /windowsHide/, 'supervisor must not hide the app window');
 
   // Console children may still hide their own windows.
   assert.match(helper, /windowsHide: true/);
@@ -254,6 +256,19 @@ test('helper relaunch: bringing the window forward is best effort, never fatal',
   // immediately instead of running a Win32 call against an unknown target.
   const activated = await module.bringDesktopToFront(1);
   assert.equal(activated, false);
+});
+
+test('window focus: verifies the real foreground window and has stronger fallbacks', async () => {
+  const { buildActivationScript, activateDesktopWindow } = await import('../plugin/lib/window-focus.mjs');
+  const script = buildActivationScript("C:\\Apps\\Bob's Harness.exe");
+  assert.match(script, /Bob''s Harness\.exe/);
+  assert.match(script, /GetForegroundWindow\(\)/);
+  assert.match(script, /AttachThreadInput/);
+  assert.match(script, /SwitchToThisWindow/);
+  assert.match(script, /if \(\$fg -eq \$h\)|GetForegroundWindow\(\) -eq \$h/);
+  const missing = await activateDesktopWindow('', { attempts: 1 });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.reason, 'missing-exe');
 });
 
 test('helper core install: only staging directories created by this run are removed', async () => {

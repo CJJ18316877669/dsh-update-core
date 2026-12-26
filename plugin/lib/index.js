@@ -1127,52 +1127,63 @@ export async function apply(ctx, config = {}) {
   // rollback point requires the `settled` heartbeat as proof of stability, and
   // a cleanup timer that fires first could never see it.
   const cleanupDelayMs = 15_000;
-  const cleanupTimer = setTimeout(() => {
-    void (async () => {
-      try {
-        const stored = await readCoreState(paths);
-        const heartbeatNow = await readHeartbeat(paths).catch(() => null);
-        // Releasing a rollback point is only allowed once this very process is
-        // settled and running: that is the evidence the updated app is stable.
-        const appHealthy = heartbeatNow?.state === 'settled'
-          && heartbeatNow?.pid === process.pid
-          && heartbeatNow?.version === PLUGIN_VERSION;
-        const ttlDays = rollbackTtlDays(config);
+  const cleanupRetryMs = 30_000;
+  const cleanupMaxRetries = 6;
+  const runCleanup = async (attempt = 0) => {
+    try {
+      const stored = await readCoreState(paths);
+      const heartbeatNow = await readHeartbeat(paths).catch(() => null);
+      // Releasing a rollback point is only allowed once this very process is
+      // settled and running: that is the evidence the updated app is stable.
+      const appHealthy = heartbeatNow?.state === 'settled'
+        && heartbeatNow?.pid === process.pid
+        && heartbeatNow?.version === PLUGIN_VERSION;
+      const ttlDays = rollbackTtlDays(config);
 
-        // Records written before the recycle bin existed carry no creation
-        // time. Stamping them now starts their clock here instead of releasing
-        // a rollback point the moment this feature first runs.
-        let coreState = stored;
-        if (coreState && !coreState.rollbackCreatedAt && coreState.rollbackInstaller) {
-          coreState = { ...coreState, rollbackCreatedAt: new Date().toISOString(), rollbackTtlDays: ttlDays };
-          await writeCoreState(paths, coreState).catch(() => {});
-        }
-
-        const report = await pruneUpdateArtifacts(paths.updatesDir, {
-          coreState,
-          appHealthy,
-          rollbackTtlDays: ttlDays,
-          // The recycle bin is on by default: a matured, healthy rollback point
-          // is released on its own. `pruneOldArtifacts: false` turns every
-          // deletion off again for users who want to inspect first.
-          dryRun: config.pruneOldArtifacts === false,
-        });
-        await writeJson(join(paths.updatesDir, 'cleanup-report.json'), {
-          ...report,
-          updatedAt: new Date().toISOString(),
-        });
-
-        // Once the core point has been released, clear the installer path that
-        // now names a deleted file. Only the core fields: the profile backup is
-        // refreshed by every run and stays valid for its own rollback.
-        if (report.rollbackPoint?.released === true && coreState?.rollbackInstaller) {
-          await writeCoreState(paths, { ...coreState, rollbackInstaller: null }).catch(() => {});
-        }
-      } catch {
-        // Cleanup is best-effort and must never block plugin startup.
+      // Records written before the recycle bin existed carry no creation
+      // time. Stamping them now starts their clock here instead of releasing
+      // a rollback point the moment this feature first runs.
+      let coreState = stored;
+      if (coreState && !coreState.rollbackCreatedAt && coreState.rollbackInstaller) {
+        coreState = { ...coreState, rollbackCreatedAt: new Date().toISOString(), rollbackTtlDays: ttlDays };
+        await writeCoreState(paths, coreState).catch(() => {});
       }
-    })();
-  }, cleanupDelayMs);
+
+      const report = await pruneUpdateArtifacts(paths.updatesDir, {
+        coreState,
+        appHealthy,
+        rollbackTtlDays: ttlDays,
+        // The recycle bin is on by default: a matured, healthy rollback point
+        // is released on its own. `pruneOldArtifacts: false` turns every
+        // deletion off again for users who want to inspect first.
+        dryRun: config.pruneOldArtifacts === false,
+      });
+      await writeJson(join(paths.updatesDir, 'cleanup-report.json'), {
+        ...report,
+        updatedAt: new Date().toISOString(),
+      });
+
+      // A freshly restarted Desktop fires this timer while the update helper is
+      // still holding its lock for the startup-log watch. Skipping forever left
+      // old artifacts behind until some later manual start; retry after the
+      // helper has finished.
+      if ((report.skipped === 'active-lock' || report.skipped === 'active-run') && attempt < cleanupMaxRetries) {
+        const retry = setTimeout(() => { void runCleanup(attempt + 1); }, cleanupRetryMs);
+        retry.unref?.();
+        return;
+      }
+
+      // Once the core point has been released, clear the installer path that
+      // now names a deleted file. Only the core fields: the profile backup is
+      // refreshed by every run and stays valid for its own rollback.
+      if (report.rollbackPoint?.released === true && coreState?.rollbackInstaller) {
+        await writeCoreState(paths, { ...coreState, rollbackInstaller: null }).catch(() => {});
+      }
+    } catch {
+      // Cleanup is best-effort and must never block plugin startup.
+    }
+  };
+  const cleanupTimer = setTimeout(() => { void runCleanup(0); }, cleanupDelayMs);
   cleanupTimer.unref?.();
   ctx.inject(['webServer'], (host) => {
     host.effect(() => {

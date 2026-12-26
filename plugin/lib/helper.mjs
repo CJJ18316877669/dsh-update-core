@@ -18,6 +18,7 @@ import {
 } from './helper-core.mjs';
 import { parse } from './vendor/semver.mjs';
 import { backupProfileConfig, restoreProfileConfig } from './profile-backup.mjs';
+import { activateDesktopWindow } from './window-focus.mjs';
 
 function arg(name, fallback) {
   const index = process.argv.indexOf(`--${name}`);
@@ -51,6 +52,7 @@ const INSTALL_WATCH_MS = 1_500;
 
 let coreMutated = false;
 let profileMutated = false;
+let lastForeground = { ok: false, reason: 'not-attempted' };
 const result = {
   state: 'starting',
   message: '',
@@ -306,7 +308,11 @@ async function launchDesktop(logPath = '') {
   }
   let child;
   try {
-    child = spawn(exe, [], {
+    // DSH Desktop itself raises the main window when started with `--updated`
+    // (window.moveTop() + window.focus() once the workspace is entered). The
+    // installer-started instance gets that flag from NSIS, but relaunching the
+    // exe without it loses the app's own foreground handoff.
+    child = spawn(exe, ['--updated'], {
       detached: true,
       stdio: fd === null ? 'ignore' : ['ignore', fd, fd],
       // Deliberately NOT `windowsHide`: that flag sets SW_HIDE in STARTUPINFO,
@@ -542,43 +548,21 @@ async function waitDesktopRunning(launchedAt, timeoutMs = 30_000, expectedPid = 
  * Ask Windows to show and activate the relaunched Desktop's main window.
  *
  * A process started by a background helper has no foreground rights, so Windows
- * creates its window behind whatever is currently active. `ShowWindowAsync`
- * restores it if it was minimised or hidden, and `SetForegroundWindow` brings it
- * forward — otherwise the update looks like it "did not reopen the app" and the
- * user clicks the icon again, which only hands off to the single instance.
+ * may create its window behind whatever is currently active. The shared
+ * implementation verifies which window is actually foreground and tries the
+ * stronger z-order/thread-input fallbacks when the first request is ignored.
  *
  * Best effort: a host that forbids the Win32 call (constrained language, another
  * desktop session) must not turn a successful update into a failure.
  *
  * @param {number} [attempts] How many times to try.
- * @returns {Promise<boolean>} Whether a window was activated.
+ * @returns {Promise<boolean>} Whether the Desktop window is really foreground.
  */
-async function bringDesktopToFront(attempts = 3) {
+async function bringDesktopToFront(attempts = 4) {
   if (process.platform !== 'win32') return false;
   if (typeof exe !== 'string' || exe.trim() === '') return false;
-  const escaped = exe.replace(/'/g, "''");
-  const script = [
-    `$target=[IO.Path]::GetFullPath('${escaped}')`,
-    // Only the window owner has a non-zero handle; helper processes do not.
-    '$owners=@(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })',
-    '$match=@($owners | Where-Object { try { [IO.Path]::GetFullPath($_.Path) -ieq $target } catch { $false } })',
-    'if($match.Count -eq 0){ exit 3 }',
-    '$h=$match[0].MainWindowHandle',
-    "$sig='[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport(\"user32.dll\")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);'",
-    'try { Add-Type -MemberDefinition $sig -Name DshFg -Namespace Dsh -ErrorAction Stop | Out-Null } catch { }',
-    // SW_RESTORE = 9: un-minimise and show without changing the size.
-    'try { [Dsh.DshFg]::ShowWindowAsync($h, 9) | Out-Null; [Dsh.DshFg]::SetForegroundWindow($h) | Out-Null } catch { exit 2 }',
-    'exit 0',
-  ].join('; ');
-
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      timeoutMs: 15_000,
-    });
-    if (result.code === 0) return true;
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 800));
-  }
-  return false;
+  lastForeground = await activateDesktopWindow(exe, { attempts });
+  return lastForeground.ok === true;
 }
 
 async function launchAndVerify() {
@@ -646,6 +630,7 @@ async function launchAndVerify() {
     startupLog: logPath ? 'ok' : 'unavailable',
     pids: alive.pids,
     foreground: activated,
+    foregroundDetail: lastForeground,
   };
 }
 
@@ -830,6 +815,8 @@ async function failWithRollback(message, detail = '', options = {}) {
       failure: message,
       detail,
       appHealthy: healthy.ok,
+      foreground: healthy.foreground === true,
+      foregroundDetail: healthy.foregroundDetail || null,
       startupLog: healthy.startupLog || null,
       startupLogDetail: healthy.failures || null,
       healthDetail: healthy.reason || null,
@@ -885,6 +872,8 @@ async function failWithRollback(message, detail = '', options = {}) {
     profileRestored,
     profileDetail,
     appHealthy: healthy.ok,
+    foreground: healthy.foreground === true,
+    foregroundDetail: healthy.foregroundDetail || null,
     startupLog: healthy.startupLog || null,
     startupLogDetail: healthy.failures || null,
     healthDetail: healthy.reason || null,
@@ -962,6 +951,8 @@ async function rollbackOnly() {
     profileRestored,
     profileDetail,
     appHealthy: healthy.ok,
+    foreground: healthy.foreground === true,
+    foregroundDetail: healthy.foregroundDetail || null,
     startupLog: healthy.startupLog || null,
     startupLogDetail: healthy.failures || null,
     healthDetail: healthy.reason || null,
@@ -1057,6 +1048,8 @@ async function updateFlow() {
     state: 'succeeded',
     message: '更新完成：应用已稳定运行，启动日志无插件激活失败，更新插件心跳与 profile 依赖完整性检查通过',
     appHealthy: true,
+    foreground: healthy.foreground === true,
+    foregroundDetail: healthy.foregroundDetail || null,
     startupLog: healthy.startupLog || null,
     relaunchedPids: healthy.pids || null,
     profileDependencies: 'ok',

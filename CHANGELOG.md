@@ -2,6 +2,40 @@
 
 All notable changes are documented here. This project follows Semantic Versioning.
 
+## [0.3.35] - 2026-12-26
+
+### Fixed — the restarted Desktop often stayed behind other windows
+
+DSH raises its own main window (`window.moveTop()` + `window.focus()`) when the
+app is launched with `--updated`. The NSIS installer passes that flag to the
+auto-started instance, but the update helper closed that instance and relaunched
+the exe with no arguments, discarding the app's own foreground handoff.
+
+- `launchDesktop()` and the supervisor's crash-relaunch path now spawn the
+  Desktop with `--updated`, so DSH raises its window itself once the workspace
+  is entered.
+- Window activation no longer treats a `SetForegroundWindow` call (or a
+  PowerShell exit code) as proof that the window is foreground. The new shared
+  `window-focus.mjs` verifies `GetForegroundWindow()` against the target
+  window, retries, and falls back to the thread-input/top-most/SwitchToThisWindow
+  sequence when the first request is ignored.
+- The helper and supervisor share that implementation instead of carrying two
+  slightly different copies (the supervisor's copy also ignored the API result).
+- The update result records `foreground` and `foregroundDetail` for diagnosis.
+
+### Fixed — post-update cleanup was skipped while the helper held the run lock
+
+After a restart the cleanup timer fires while the helper is still watching the
+startup log with the update lock held, so `pruneUpdateArtifacts()` returned
+`active-lock` and never ran again. Cleanup now retries a bounded number of times
+after an active lock or active run instead of skipping the rest of the session.
+
+### Tests
+
+- `--updated` launch arguments for helper and supervisor, the shared activation
+  script's foreground verification and fallbacks, and missing-exe handling;
+  **246/246** pass.
+
 ## [0.3.34] - 2026-12-18
 
 ### Fixed — the core rollback installer was downloaded from a 404 URL

@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, writeJson } from './store.mjs';
 import { refreshRunLock, releaseRunLock, touchRunLock } from './run-lock.mjs';
+import { activateDesktopWindow } from './window-focus.mjs';
 
 const HELPER = fileURLToPath(new URL('./helper.mjs', import.meta.url));
 /**
@@ -91,7 +92,9 @@ async function relaunchDesktop() {
   return new Promise((resolvePromise) => {
     // No `windowsHide`: it sets SW_HIDE in STARTUPINFO and the relaunched app can
     // inherit it, opening its main window hidden instead of in front.
-    const child = spawn(exe, [], { detached: true, stdio: 'ignore', env });
+    // `--updated` makes DSH raise its own main window (moveTop + focus) when it
+    // enters the workspace, the same path the official installer uses.
+    const child = spawn(exe, ['--updated'], { detached: true, stdio: 'ignore', env });
     const settle = (value) => resolvePromise(value);
     child.once('spawn', () => {
       child.unref();
@@ -99,45 +102,6 @@ async function relaunchDesktop() {
     });
     child.once('error', () => settle(false));
   });
-}
-
-/**
- * Bring the relaunched Desktop's window to the front.
- *
- * A process started by this background supervisor has no foreground rights, so
- * Windows opens its window behind the active application. Bounded and best
- * effort: a host that refuses the Win32 call must not fail the recovery.
- *
- * @returns {Promise<void>}
- */
-async function activateDesktopWindow() {
-  if (process.platform !== 'win32') return;
-  const escaped = exe.replace(/'/g, "''");
-  const script = [
-    `$target=[IO.Path]::GetFullPath('${escaped}')`,
-    '$owners=@(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })',
-    '$match=@($owners | Where-Object { try { [IO.Path]::GetFullPath($_.Path) -ieq $target } catch { $false } })',
-    'if($match.Count -eq 0){ exit 3 }',
-    '$h=$match[0].MainWindowHandle',
-    "$sig='[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport(\"user32.dll\")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);'",
-    'try { Add-Type -MemberDefinition $sig -Name DshFg -Namespace Dsh -ErrorAction Stop | Out-Null } catch { }',
-    'try { [Dsh.DshFg]::ShowWindowAsync($h, 9) | Out-Null; [Dsh.DshFg]::SetForegroundWindow($h) | Out-Null } catch { exit 2 }',
-    'exit 0',
-  ].join('; ');
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const ok = await new Promise((resolvePromise) => {
-      const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-      const timer = setTimeout(() => { try { child.kill(); } catch { /* best effort */ } resolvePromise(false); }, 15_000);
-      timer.unref?.();
-      child.once('error', () => { clearTimeout(timer); resolvePromise(false); });
-      child.once('close', (code) => { clearTimeout(timer); resolvePromise(code === 0); });
-    });
-    if (ok) return;
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 800));
-  }
 }
 
 async function runSupervised() {
@@ -181,7 +145,7 @@ async function runSupervised() {
   }).catch(() => {});
   await relaunchDesktop();
   // Recovery brought the app back; make sure the user can actually see it.
-  await activateDesktopWindow().catch(() => {});
+  await activateDesktopWindow(exe, { attempts: 12, delayMs: 1_500 }).catch(() => {});
   return 1;
 }
 
@@ -201,6 +165,7 @@ runSupervised().catch(async (error) => {
     }
   }
   await relaunchDesktop();
+  await activateDesktopWindow(exe, { attempts: 12, delayMs: 1_500 }).catch(() => {});
   process.exitCode = 1;
 }).finally(async () => {
   if (lockHeartbeat) clearInterval(lockHeartbeat);
